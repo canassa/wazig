@@ -1494,7 +1494,8 @@ fn asmCmovccRegisterMemory(self: *CodeGen, cc: Condition, reg: Register, m: Memo
     }
 }
 
-fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register) !void {
+/// A `cc` of `.z_and_np` or `.nz_or_p` clobbers `tmp_reg` and leaves the result in eflags as `.nz`!
+fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register, tmp_reg: Register) !void {
     _ = try self.addInst(.{
         .tag = switch (cc) {
             else => .set,
@@ -1510,20 +1511,27 @@ fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register) !void {
                 .fixes = .fromCond(cc),
                 .r1 = reg,
             } },
-            .z_and_np, .nz_or_p => data: {
-                // Each register holds one of the two flags, so they must be different.
-                const reg_lock = self.register_manager.lockReg(reg);
-                defer if (reg_lock) |lock| self.register_manager.unlockReg(lock);
-                break :data .{ .rr = .{
-                    .r1 = reg,
-                    .r2 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
-                } };
-            },
+            .z_and_np, .nz_or_p => .{ .rr = .{
+                .r1 = reg,
+                .r2 = tmp_reg,
+            } },
         },
     });
+    switch (cc) {
+        else => {},
+        .z_and_np, .nz_or_p => {
+            assert(tmp_reg != .none);
+            if (self.eflags_inst) |inst| {
+                const tracking = self.inst_tracking.getPtr(inst).?;
+                assert(tracking.short.eflags == cc);
+                tracking.short = .{ .eflags = .nz };
+            }
+        },
+    }
 }
 
-fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory) !void {
+/// A `cc` of `.z_and_np` or `.nz_or_p` clobbers `tmp_reg` and leaves the result in eflags as `.nz`!
+fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory, tmp_reg: Register) !void {
     const payload = try self.addExtra(Mir.Memory.encode(m));
     _ = try self.addInst(.{
         .tag = switch (cc) {
@@ -1541,11 +1549,22 @@ fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory) !void {
                 .payload = payload,
             } },
             .z_and_np, .nz_or_p => .{ .rx = .{
-                .r1 = (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+                .r1 = tmp_reg,
                 .payload = payload,
             } },
         },
     });
+    switch (cc) {
+        else => {},
+        .z_and_np, .nz_or_p => {
+            assert(tmp_reg != .none);
+            if (self.eflags_inst) |inst| {
+                const tracking = self.inst_tracking.getPtr(inst).?;
+                assert(tracking.short.eflags == cc);
+                tracking.short = .{ .eflags = .nz };
+            }
+        },
+    }
 }
 
 fn asmJmpReloc(self: *CodeGen, target: Mir.Inst.Index) !Mir.Inst.Index {
@@ -89546,21 +89565,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dbg_var_ptr => op_ty.childType(zcu),
                     .dbg_var_val, .dbg_arg_inline => op_ty,
                 };
-                var ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
-                var mcv = ops[0].tracking(cg).short;
-                switch (mcv) {
-                    else => {},
-                    .eflags => |cc| switch (cc) {
-                        else => {},
-                        // These values would self destruct. Maybe we make them use their
-                        // turing complete dwarf expression interpreters for once?
-                        .z_and_np, .nz_or_p => {
-                            try cg.spillEflagsIfOccupied();
-                            mcv = ops[0].tracking(cg).short;
-                        },
-                    },
-                }
-
+                const ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
                 try cg.mir_locals.append(cg.gpa, .{
                     .name = switch (air_name) {
                         .none => switch (air_tag) {
@@ -177139,7 +177144,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                             .scale = .@"8",
                             .disp = @as(i32, regs_frame_addr.info.frame_off) - 8 * param_reg_len,
                         } },
-                    });
+                    }, .none);
                 } else {
                     const elem_reg =
                         try cg.register_manager.allocReg(null, regSetForRegClass(elem_rc));
@@ -177340,7 +177345,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             ) |dst_reg, elem_index| if (elem_ty.toIntern() == .bool_type) {
                 try cg.asmRegisterRegister(.{ ._, .xor }, dst_reg.to32(), dst_reg.to32());
                 try cg.asmMemoryImmediate(.{ ._, .bt }, src_mem, .u(elem_index));
-                try cg.asmSetccRegister(.c, dst_reg.to8());
+                try cg.asmSetccRegister(.c, dst_reg.to8(), .none);
             } else try strat.read(cg, dst_reg.toSize(elem_size, cg.target), .{
                 .base = src_mem.base,
                 .mod = .{ .rm = .{
@@ -177553,6 +177558,7 @@ fn genTry(
 ) !MCValue {
     const liveness_cond_br = self.liveness.getCondBr(inst);
 
+    try self.spillEflagsIfOccupied();
     const operand_mcv = try self.resolveInst(operand);
     const is_err_mcv = if (operand_is_ptr)
         try self.isErrPtr(null, operand_ty, operand_mcv)
@@ -177617,6 +177623,13 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const then_body = cond_br.then_body;
     const else_body = cond_br.else_body;
 
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (cond_br.condition.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const cond = try self.resolveInst(cond_br.condition);
     const cond_ty = self.typeOf(cond_br.condition);
 
@@ -178169,8 +178182,13 @@ fn zeroExtendTableIndex(cg: *CodeGen, unsigned_ty: Type, index_reg: Register) !v
 
 fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
-    // Saving the result of a float comparison changes the flags, so do that before using them.
-    if (!self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied();
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (switch_br.operand.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const condition = try self.resolveInst(switch_br.operand);
 
     // If the condition dies here in this switch instruction, process
@@ -178187,8 +178205,13 @@ fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
-    // Saving the result of a float comparison changes the flags, so do that before using them.
-    if (!self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied();
+    if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
+        else => {},
+        // Spilling these clobbers them and takes a scratch register, so do it
+        // before the condition is resolved and its register can be freed
+        .z_and_np, .nz_or_p => if (switch_br.operand.toIndex() != eflags_inst or
+            !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
+    };
     const condition = try self.resolveInst(switch_br.operand);
 
     // `airSwitchDispatch` uses the register as an index, which does not work for registers like AH.
@@ -179855,7 +179878,16 @@ fn genSetReg(
             ), opts),
             .ip, .cr, .dr => unreachable,
         },
-        .eflags => |cc| try cg.asmSetccRegister(cc, dst_reg.to8()),
+        .eflags => |cc| switch (cc) {
+            else => try cg.asmSetccRegister(cc, dst_reg.to8(), .none),
+            .z_and_np, .nz_or_p => {
+                const dst_lock = cg.register_manager.lockReg(dst_reg);
+                defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
+                const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+
+                try cg.asmSetccRegister(cc, dst_reg.to8(), tmp_reg.to8());
+            },
+        },
         .immediate => |imm| {
             if (imm == 0) {
                 if (cg.eflags_inst != null) {
@@ -180236,7 +180268,7 @@ fn genSetReg(
             try cg.asmSetccMemory(src_reg_ov.eflags, .{
                 .base = .{ .frame = frame_index },
                 .mod = .{ .rm = .{ .size = .byte, .disp = first_size } },
-            });
+            }, .none);
             try cg.asmRegisterMemory(.{ ._, .mov }, registerAlias(dst_reg, abi_size), .{
                 .base = .{ .frame = frame_index },
                 .mod = .{ .rm = .{ .size = .fromSize(frame_size) } },
@@ -180535,7 +180567,10 @@ fn genSetMem(
         },
         .eflags => |cc| try cg.asmSetccMemory(cc, .{ .base = base, .mod = .{
             .rm = .{ .size = .byte, .disp = disp },
-        } }),
+        } }, switch (cc) {
+            else => .none,
+            .z_and_np, .nz_or_p => (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to8(),
+        }),
         .register => |src_reg| {
             const ip = &zcu.intern_pool;
             const mem_size = switch (base) {
@@ -184047,6 +184082,12 @@ const Temp = struct {
                     }
                 },
                 .eflags => |cc| {
+                    const temp = switch (cc) {
+                        else => null,
+                        .z_and_np, .nz_or_p => try cg.tempAllocReg(.u8, abi.RegisterClass.gp),
+                    };
+                    // the allocation can spill the pointer
+                    while (try ptr.toLea(cg)) {}
                     // hack around linker relocation bugs
                     switch (ptr.tracking(cg).short) {
                         else => {},
@@ -184059,7 +184100,9 @@ const Temp = struct {
                     try cg.asmSetccMemory(
                         cc,
                         try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        if (temp) |t| t.tracking(cg).short.register.to8() else .none,
                     );
+                    if (temp) |t| try t.die(cg);
                 },
                 .register => |val_reg| try ptr.storeRegs(val_ty, &.{
                     registerAlias(val_reg, @intCast(cg.unalignedSize(val_ty))),
@@ -184095,6 +184138,7 @@ const Temp = struct {
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
                         try ptr.tracking(cg).short.deref().mem(cg, .{ .size = .byte }),
+                        .none,
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
@@ -184179,13 +184223,21 @@ const Temp = struct {
                         .disp = opts.disp,
                     }), val_op);
                 },
-                .eflags => |cc| try cg.asmSetccMemory(
-                    cc,
-                    try dst.tracking(cg).short.mem(cg, .{
-                        .size = .byte,
-                        .disp = opts.disp,
-                    }),
-                ),
+                .eflags => |cc| {
+                    const temp = switch (cc) {
+                        else => null,
+                        .z_and_np, .nz_or_p => try cg.tempAllocReg(.u8, abi.RegisterClass.gp),
+                    };
+                    try cg.asmSetccMemory(
+                        cc,
+                        try dst.tracking(cg).short.mem(cg, .{
+                            .size = .byte,
+                            .disp = opts.disp,
+                        }),
+                        if (temp) |t| t.tracking(cg).short.register.to8() else .none,
+                    );
+                    if (temp) |t| try t.die(cg);
+                },
                 .register => |val_reg| try dst.writeReg(opts.disp, val_ty, registerAlias(
                     val_reg,
                     @intCast(val_ty.abiSize(zcu)),
@@ -184223,6 +184275,7 @@ const Temp = struct {
                             .size = .byte,
                             .disp = opts.disp + first_size,
                         }),
+                        .none,
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
