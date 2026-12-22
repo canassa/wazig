@@ -825,6 +825,8 @@ const compile_usage =
     \\  --debug-auto-inline=[t]      Inline calls of callees costing up to [t], 'tiny[:t]' for only
     \\                               those without loops and calls, 'all' eligible callees, or
     \\                               'off', in every optimization mode
+    \\  --debug-slots=[mode]         Use registers instead of stack slots with the same value in the
+    \\                               x86_64 backend: on, off, or verify to check each function
     \\  --debug-inline-stats         Print what the automatic inliner did with each function
     \\
 ;
@@ -955,6 +957,7 @@ fn buildOutputType(
     var debug_incremental = false;
     var auto_inline: ?Air.Inline.Override = null;
     var debug_inline_stats = false;
+    var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var verbose_link = (!native_os.isWasi() or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
     var verbose_cc = (!native_os.isWasi() or builtin.link_libc) and
@@ -1528,6 +1531,13 @@ fn buildOutputType(
                                 fatal("expected a threshold, 'tiny[:threshold]', 'all' or 'off' after --debug-auto-inline=, found '{s}'", .{rest});
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-auto-inline has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "--debug-slots=")) |rest| {
+                        if (build_options.enable_debug_extensions) {
+                            debug_slots = std.meta.stringToEnum(@TypeOf(debug_slots), rest) orelse
+                                fatal("expected 'on', 'off' or 'verify' after --debug-slots=, found '{s}'", .{rest});
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-slots has no effect.", .{});
                         }
                     } else if (mem.eql(u8, arg, "--debug-inline-stats")) {
                         if (build_options.enable_debug_extensions) {
@@ -3859,6 +3869,7 @@ fn buildOutputType(
         .debug_incremental = debug_incremental,
         .auto_inline = auto_inline,
         .debug_inline_stats = debug_inline_stats,
+        .debug_slots = debug_slots,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,
