@@ -4541,6 +4541,12 @@ fn performAllTheWork(
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
 
+    // Regardless of errors, `comp.zcu` needs to update its generation number. This happens only once
+    // the link queue is done, because the linker also compares generations.
+    defer if (comp.zcu) |zcu| {
+        zcu.generation += 1;
+    };
+
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
 
@@ -4559,8 +4565,6 @@ fn performAllTheWork(
 
     defer if (comp.zcu) |zcu| zcu.codegen_task_pool.cancel(zcu);
     if (comp.zcu) |zcu| {
-        // Regardless of errors, `comp.zcu` needs to update its generation number.
-        defer zcu.generation += 1;
         const active = zcu.acquire();
         defer active.release();
         try active.pt.update(main_progress_node, &decl_work_timer);
