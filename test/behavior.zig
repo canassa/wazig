@@ -55,6 +55,7 @@ test {
     _ = @import("behavior/int128.zig");
     _ = @import("behavior/int_comparison_elision.zig");
     _ = @import("behavior/int_immediate.zig");
+    _ = @import("behavior/integer_padding.zig");
     _ = @import("behavior/narrow_int_uses.zig");
     _ = @import("behavior/ptrfromint.zig");
     _ = @import("behavior/ir_block_deps.zig");
@@ -153,7 +154,6 @@ test {
         _ = @import("behavior/import_c_keywords.zig");
     }
 }
-
 // This bug only repros in the root file
 test "dereference @embedFile() of a file full of zero bytes" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
