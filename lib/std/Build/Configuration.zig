@@ -1039,8 +1039,8 @@ pub const Step = extern struct {
             has_wit_path: bool = false,
             has_wit_world: bool = false,
             has_wasi_adapter: bool = false,
-
-            _: u4 = 0,
+            auto_inline: DefaultingBool,
+            _: u2 = 0,
         };
 
         pub fn isDynamicLibrary(compile: *const Compile) bool {

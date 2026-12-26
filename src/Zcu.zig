@@ -346,10 +346,37 @@ cur_analysis_timer: ?Compilation.Timer = null,
 
 codegen_task_pool: CodegenTaskPool,
 
+/// The AIR of every function that `Air.Inline` may inline, keyed by function. Only the thread
+/// doing semantic analysis touches it: the inliner runs on a function's AIR before its codegen
+/// task starts, so codegen never reads an entry, and an entry is destroyed only when its function
+/// is analyzed again or the `Zcu` is destroyed.
+inline_cache: std.array_hash_map.Auto(InternPool.Index, *Air.Inline.Cached) = .empty,
+/// How deeply `Zcu.PerThread.inlineCalls` is analyzing callees ahead of their callers.
+inline_depth: u32 = 0,
+/// Functions whose inlining and codegen wait until analysis is back at its root, where their
+/// callees can be analyzed first (see `Zcu.PerThread.analyzeFuncBody`). In analysis order.
+inline_deferred: std.ArrayList(DeferredFuncBody) = .empty,
+/// The last `generation` in which a type layout or the type of a `Nav` was outdated. Either can change
+/// the code generated from AIR that is itself unchanged, for example a field offset, and the callers
+/// that hold a copy of the AIR have no dependency on it.
+inline_context_generation: ?u32 = null,
+/// Populated with `--debug-inline-stats`.
+inline_stats: if (build_options.enable_debug_extensions) Air.Inline.Stats else void =
+    if (build_options.enable_debug_extensions) .{} else {},
+
 generation: u32 = 0,
 
 /// Only access from the Sema thread.
 anon_name_counter: u32,
+
+/// The AIR of a function analyzed while another unit's analysis was in progress, whose inlining
+/// and codegen `Zcu.PerThread.finishDeferredFuncBodies` does.
+pub const DeferredFuncBody = struct {
+    func: InternPool.Index,
+    air: Air,
+    /// The hash of the function's cached AIR from its previous analysis, see `Zcu.PerThread.signalFuncAir`.
+    old_air_hash: ?u64,
+};
 
 pub const DependencyReason = struct {
     src: LazySrcLoc,
@@ -2928,6 +2955,12 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.local_zir_cache.handle.close(io);
         zcu.global_zir_cache.handle.close(io);
 
+        for (zcu.inline_cache.values()) |cached| cached.destroy(gpa);
+        zcu.inline_cache.deinit(gpa);
+        for (zcu.inline_deferred.items) |*deferred| deferred.air.deinit(gpa);
+        zcu.inline_deferred.deinit(gpa);
+        if (build_options.enable_debug_extensions) zcu.inline_stats.deinit(gpa);
+
         for (zcu.failed_analysis.values()) |value| value.destroy(gpa);
         for (zcu.failed_codegen.values()) |value| value.destroy(gpa);
         for (zcu.failed_types.values()) |value| value.destroy(gpa);
@@ -3219,6 +3252,10 @@ pub fn markDependeeOutdated(
 ) !void {
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
+    switch (dependee) {
+        .type_layout, .nav_ty => zcu.inline_context_generation = zcu.generation,
+        else => {},
+    }
     var it = zcu.intern_pool.dependencyIterator(dependee);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
@@ -3324,28 +3361,38 @@ fn markPoDependeeUpToDateInner(zcu: *Zcu, dependee: InternPool.Dependee) !void {
             .nav_ty => |nav| try zcu.markPoDependeeUpToDateInner(.{ .nav_ty = nav }),
             .type_layout => |ty| try zcu.markPoDependeeUpToDateInner(.{ .type_layout = ty }),
             .struct_defaults => |ty| try zcu.markPoDependeeUpToDateInner(.{ .struct_defaults = ty }),
-            .func => |func| try zcu.markPoDependeeUpToDateInner(.{ .func_ies = func }),
+            .func => |func| {
+                try zcu.markPoDependeeUpToDateInner(.{ .func_ies = func });
+                try zcu.markPoDependeeUpToDateInner(.{ .func_air = func });
+            },
             .memoized_state => |stage| try zcu.markPoDependeeUpToDateInner(.{ .memoized_state = stage }),
         }
     }
 }
 
 /// Given a AnalUnit which is newly outdated or PO, mark all AnalUnits which may
-/// in turn be PO, due to a dependency on the original AnalUnit's tyval or IES.
+/// in turn be PO, due to a dependency on the original AnalUnit's tyval, IES or AIR.
 ///
 /// Assumes that `zcu.outdated_lock` is already held exclusively.
 fn markTransitiveDependersPotentiallyOutdated(zcu: *Zcu, maybe_outdated: AnalUnit) Allocator.Error!void {
+    switch (maybe_outdated.unwrap()) {
+        .@"comptime" => {}, // analysis of a comptime decl can't outdate any dependencies
+        .nav_val => |nav| try zcu.markDependersPotentiallyOutdated(.{ .nav_val = nav }),
+        .nav_ty => |nav| try zcu.markDependersPotentiallyOutdated(.{ .nav_ty = nav }),
+        .type_layout => |ty| try zcu.markDependersPotentiallyOutdated(.{ .type_layout = ty }),
+        .struct_defaults => |ty| try zcu.markDependersPotentiallyOutdated(.{ .struct_defaults = ty }),
+        .func => |func_index| {
+            try zcu.markDependersPotentiallyOutdated(.{ .func_ies = func_index });
+            try zcu.markDependersPotentiallyOutdated(.{ .func_air = func_index });
+        },
+        .memoized_state => |stage| try zcu.markDependersPotentiallyOutdated(.{ .memoized_state = stage }),
+    }
+}
+
+/// Assumes that `zcu.outdated_lock` is already held exclusively.
+fn markDependersPotentiallyOutdated(zcu: *Zcu, dependee: InternPool.Dependee) Allocator.Error!void {
     const gpa = zcu.comp.gpa;
     const ip = &zcu.intern_pool;
-    const dependee: InternPool.Dependee = switch (maybe_outdated.unwrap()) {
-        .@"comptime" => return, // analysis of a comptime decl can't outdate any dependencies
-        .nav_val => |nav| .{ .nav_val = nav },
-        .nav_ty => |nav| .{ .nav_ty = nav },
-        .type_layout => |ty| .{ .type_layout = ty },
-        .struct_defaults => |ty| .{ .struct_defaults = ty },
-        .func => |func_index| .{ .func_ies = func_index },
-        .memoized_state => |stage| .{ .memoized_state = stage },
-    };
     deps_log.debug("potentially outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
     var it = ip.dependencyIterator(dependee);
     while (it.next()) |po| {
@@ -4614,6 +4661,10 @@ fn formatDependee(data: FormatDependee, writer: *Io.Writer) Io.Writer.Error!void
             const fqn = ip.getNav(ip.indexToKey(ip_index).func.owner_nav).fqn;
             return writer.print("func_ies('{f}')", .{fqn.fmt(ip)});
         },
+        .func_air => |ip_index| {
+            const fqn = ip.getNav(ip.indexToKey(ip_index).func.owner_nav).fqn;
+            return writer.print("func_air('{f}')", .{fqn.fmt(ip)});
+        },
         .source_file => |file| {
             const file_path = zcu.fileByIndex(file).path;
             return writer.print("source_file('{f}')", .{file_path.fmt(zcu.comp)});
@@ -5424,6 +5475,7 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         air: *Air,
+        uninlined_air: ?Air,
         /// If `true`, this function will take ownership of `air`, freeing it after codegen
         /// completes; it is not assumed that `air` will outlive this function. If `false`,
         /// codegen will operate on `air` via the given pointer, which it is assumed will
@@ -5435,9 +5487,11 @@ pub const CodegenTaskPool = struct {
         // To avoid consuming an excessive amount of memory, there is a limit on the total number of AIR
         // bytes which can be in the codegen/link pipeline at one time. If we exceed this limit, we must
         // wait for codegen/link to finish some WIP functions so they catch up with us.
-        const actual_air_bytes: u32 = @intCast(air.instructions.len * 5 + air.extra.items.len * 4);
+        assert(uninlined_air == null or move_air);
+        const actual_air_bytes = air.instructions.len * 5 + air.extra.items.len * 4 +
+            if (uninlined_air) |original| original.instructions.len * 5 + original.extra.items.len * 4 else 0;
         // We need to let all AIR through eventually, even if one function exceeds `max_air_bytes_in_flight`.
-        const effective_air_bytes: u32 = @min(actual_air_bytes, max_air_bytes_in_flight);
+        const effective_air_bytes: u32 = @intCast(@min(actual_air_bytes, max_air_bytes_in_flight));
         assert(effective_air_bytes > 0);
 
         const index: Index = index: {
@@ -5465,10 +5519,10 @@ pub const CodegenTaskPool = struct {
         assert(zcu.pending_codegen_jobs.fetchAdd(1, .monotonic) > 0); // the "Code Generation" node is still active
         assert(pool.task_funcs[@backingInt(index)] == .none);
         pool.task_funcs[@backingInt(index)] = func_index;
-        pool.task_air_bytes[@backingInt(index)] = actual_air_bytes;
+        pool.task_air_bytes[@backingInt(index)] = effective_air_bytes;
         pool.task_futures[@backingInt(index)] = if (move_air) io.async(
             workerCodegenOwnedAir,
-            .{ zcu, func_index, air.* },
+            .{ zcu, func_index, air.*, uninlined_air },
         ) else io.async(
             workerCodegenExternalAir,
             .{ zcu, func_index, air },
@@ -5512,16 +5566,19 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         orig_air: Air,
+        uninlined_air: ?Air,
     ) CodegenResult {
         // We own `air` now, so we are responsbile for freeing it.
         var air = orig_air;
         defer air.deinit(zcu.comp.gpa);
+        var original = uninlined_air;
+        defer if (original) |*backup| backup.deinit(zcu.comp.gpa);
         const io = zcu.comp.io;
         const tid: Zcu.PerThread.Id = .acquire(io);
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, &air);
+        return active.pt.runCodegen(func_index, &air, if (original) |*backup| backup else null);
     }
     fn workerCodegenExternalAir(
         zcu: *Zcu,
@@ -5533,7 +5590,7 @@ pub const CodegenTaskPool = struct {
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, air);
+        return active.pt.runCodegen(func_index, air, null);
     }
 };
 

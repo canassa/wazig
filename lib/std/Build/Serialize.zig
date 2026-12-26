@@ -221,6 +221,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .has_wit_path = c.wit_path != null,
                             .has_wit_world = c.wit_world != null,
                             .has_wasi_adapter = c.wasi_adapter != null,
+                            .auto_inline = .init(c.auto_inline),
                         },
                         .root_module = try s.addModule(c.root_module),
                         .root_name = try wc.addString(c.name),

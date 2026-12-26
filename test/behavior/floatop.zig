@@ -287,8 +287,24 @@ test "cmp as the result of a later branch" {
 
     inline for (.{ f16, f32, f64, f80, f128 }) |T| {
         try testCmpLaterBranch(T);
+        try expectX87Empty();
         try comptime testCmpLaterBranch(T);
     }
+}
+
+/// Between calls, every x87 register must be empty. A register left in use makes a later load
+/// overflow the x87 stack.
+fn expectX87Empty() !void {
+    if (builtin.cpu.arch != .x86_64) return;
+    if (builtin.zig_backend != .stage2_x86_64 and builtin.zig_backend != .stage2_llvm) return;
+    var env: [28]u8 align(4) = undefined;
+    asm volatile (
+        \\fnstenv (%[env])
+        \\fldenv (%[env])
+        :
+        : [env] "r" (&env),
+        : .{ .memory = true });
+    try expect(std.mem.readInt(u16, env[8..10], .little) == 0xffff);
 }
 
 fn testCmpLaterBranch(comptime T: type) !void {

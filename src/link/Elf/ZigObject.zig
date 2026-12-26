@@ -1365,6 +1365,7 @@ fn updateNavCode(
     shdr_index: u32,
     code: []const u8,
     stt_bits: u8,
+    code_alignment: Atom.Alignment,
 ) link.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -1381,7 +1382,7 @@ fn updateNavCode(
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
-        }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+        }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)).maxStrict(code_alignment),
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
 
@@ -1574,7 +1575,7 @@ pub fn updateFunc(
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
         break :blk .{ atom_ptr.value, atom_ptr.alignment };
     };
-    try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC);
+    try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC, mir.alignment(zcu));
     const new_rva, const new_alignment = blk: {
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
         break :blk .{ atom_ptr.value, atom_ptr.alignment };
@@ -1703,7 +1704,7 @@ pub fn updateNav(
         if (elf_file.sections.items(.shdr)[shndx].sh_flags & elf.SHF_TLS != 0)
             try self.updateTlv(elf_file, pt, nav_index, sym_index, shndx, code)
         else
-            try self.updateNavCode(elf_file, pt, nav_index, sym_index, shndx, code, elf.STT_OBJECT);
+            try self.updateNavCode(elf_file, pt, nav_index, sym_index, shndx, code, elf.STT_OBJECT, .@"1");
 
         if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,

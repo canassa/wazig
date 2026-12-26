@@ -141,11 +141,20 @@
         .issue_12706 = .{
             .path = "issue_12706",
         },
+        .auto_inline = .{
+            .path = "auto_inline",
+        },
+        .loop_alignment = .{
+            .path = "loop_alignment",
+        },
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },
         .strip_struct_init = .{
             .path = "strip_struct_init",
+        },
+        .volatile_partial_load = .{
+            .path = "volatile_partial_load",
         },
         .zerolength_check = .{
             .path = "zerolength_check",
