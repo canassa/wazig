@@ -2548,9 +2548,9 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 const int_ty: IntType = .fromType(cg, ty);
 
                 const result = switch (tag) {
-                    .add => try cg.intAdd(int_ty, lhs, rhs),
-                    .sub => try cg.intSub(int_ty, lhs, rhs),
-                    .mul => if (int_ty.bits >= 65 and int_ty.bits <= 128)
+                    .add, .add_optimized => try cg.intAdd(int_ty, lhs, rhs),
+                    .sub, .sub_optimized => try cg.intSub(int_ty, lhs, rhs),
+                    .mul, .mul_optimized => if (int_ty.bits >= 65 and int_ty.bits <= 128)
                         try cg.intMul128(
                             lhs,
                             rhs,
@@ -2560,14 +2560,14 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                         )
                     else
                         try cg.intMul(int_ty, lhs, rhs),
-                    .rem => try cg.intRem(int_ty, lhs, rhs),
-                    .mod => try cg.intMod(int_ty, lhs, rhs),
+                    .rem, .rem_optimized => try cg.intRem(int_ty, lhs, rhs),
+                    .mod, .mod_optimized => try cg.intMod(int_ty, lhs, rhs),
                     .max => try cg.intMax(int_ty, lhs, rhs),
                     .min => try cg.intMin(int_ty, lhs, rhs),
-                    .div_exact => try cg.intDiv(int_ty, lhs, rhs),
-                    .div_trunc => try cg.intDiv(int_ty, lhs, rhs),
-                    .div_floor => try cg.intDivFloor(int_ty, lhs, rhs),
-                    .div_ceil => try cg.intDivCeil(int_ty, lhs, rhs),
+                    .div_exact, .div_exact_optimized => try cg.intDiv(int_ty, lhs, rhs),
+                    .div_trunc, .div_trunc_optimized => try cg.intDiv(int_ty, lhs, rhs),
+                    .div_floor, .div_floor_optimized => try cg.intDivFloor(int_ty, lhs, rhs),
+                    .div_ceil, .div_ceil_optimized => try cg.intDivCeil(int_ty, lhs, rhs),
                     else => unreachable,
                 };
 
