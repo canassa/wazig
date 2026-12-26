@@ -12,7 +12,7 @@ from unittest import mock
 import release_gate
 
 MACOS_ID = "smoke-macos"
-MACOS_NAME = "Smoke wazig on aarch64-macos"
+MACOS_NAME = "Smoke wazig and wazigb on aarch64-macos"
 
 # From cataggar/ghr run 51177514703, attempt 2: no runner was ever found. The jobs API says
 # ``cancelled``, but ``needs`` said ``abandoned``.

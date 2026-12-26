@@ -1,7 +1,10 @@
 name: aarch64 Backend CI
 
-# Builds the compiler without LLVM on arm64 Linux and macOS, and runs the behavior tests with the
-# self-hosted aarch64 backend.
+# Builds the compiler without LLVM on arm64 Linux, runs the behavior tests with the self-hosted
+# aarch64 backend, then has that backend build `wazigb` itself and tests the result. The Linux job
+# also compiles the behavior tests and `wazigb` for aarch64-macos, so that pull requests need no
+# macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to
+# main, or when started by hand.
 
 on:
   push:
@@ -16,6 +19,7 @@ on:
       - test/behavior/**
   pull_request:
     paths: *paths
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,9 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: linux, runner: ubuntu-24.04-arm }
-          - { os: macos, runner: macos-15 }
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"linux","runner":"ubuntu-24.04-arm"}]' || '[{"os":"linux","runner":"ubuntu-24.04-arm"},{"os":"macos","runner":"macos-15"}]') }}
     env:
       HOST: aarch64-${{ matrix.os }}
     steps:
@@ -75,3 +77,72 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+
+      - name: Compile the behavior tests for aarch64-macos
+        if: matrix.os == 'linux'
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"
+          failed=0
+          for flags in "-ODebug" "-OReleaseFast -fstrip"; do
+            echo "::group::behavior for aarch64-macos $flags"
+            out="$RUNNER_TEMP/behavior-macos"
+            rm -f "$out"
+            # shellcheck disable=SC2086
+            "$zig" test --zig-lib-dir lib -fno-llvm -target aarch64-macos $flags \
+              --test-no-exec -femit-bin="$out" test/behavior.zig || failed=1
+            file "$out" | grep -F 'Mach-O 64-bit' | grep -F arm64 || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+      - name: Build wazigb for aarch64-macos with the self-hosted backend
+        if: matrix.os == 'linux'
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build \
+            --prefix "$RUNNER_TEMP/wazigb-macos" \
+            --maxrss 16000000000 \
+            -Dtarget=aarch64-macos \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=false \
+            -Duse-llvm=false \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="$VERSION"
+          file "$RUNNER_TEMP/wazigb-macos/zig" | grep -F 'Mach-O 64-bit' | grep -F arm64
+
+      - name: Build wazigb with the self-hosted backend
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build \
+            --prefix "$RUNNER_TEMP/wazigb" \
+            --maxrss 16000000000 \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=false \
+            -Duse-llvm=false \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="$VERSION"
+
+      - name: Test the self-hosted wazigb
+        run: |
+          zig="$RUNNER_TEMP/wazigb/zig"
+          "$zig" test --zig-lib-dir lib -fno-llvm test/behavior.zig
+          project="$RUNNER_TEMP/project"
+          mkdir -p "$project"
+          cd "$project"
+          export ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib"
+          "$zig" init
+          "$zig" build run
+          "$zig" build test
+          # `build` has to get skipped and failed tests from the test runner, too.
+          printf '%s\n' 'test "skipped" {' '    return error.SkipZigTest;' '}' 'test "fails" {' '    return error.Expected;' '}' >> src/main.zig
+          if "$zig" build test --summary all > summary.txt 2>&1; then
+            cat summary.txt
+            echo "::error::zig build test passed with a failing test"
+            exit 1
+          fi
+          cat summary.txt
+          grep -F '1 skipped, 1 failed' summary.txt

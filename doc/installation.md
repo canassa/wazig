@@ -3,7 +3,7 @@
 | Compiler | Runs on | LLVM | Best for |
 | --- | --- | --- | --- |
 | [`wazig`](#wazig) | Linux, macOS, and Windows, on x86_64 and aarch64 | Yes | Everything. Start with this one |
-| [`wazigb`](#wazigb) | Linux x86_64 and aarch64 | No | Projects without C or C++, in a smaller download |
+| [`wazigb`](#wazigb) | Linux x86_64 and aarch64, and macOS aarch64 | No | Projects without C or C++, in a smaller download |
 | [`wazigi`](#wazigi) | [Wasmtime](https://wasmtime.dev/) 52 | No | Compiling Zig to WebAssembly in a sandbox |
 
 Download a [release](https://github.com/wazig-dev/wazig/releases), or install one with [`ghr`](https://github.com/cataggar/ghr) v0.11.1 or later. All three compilers can be installed next to each other and next to `zig`.
@@ -56,14 +56,14 @@ C++ exceptions work on WASI when the target enables the `exception_handling` CPU
 
 ## `wazigb`
 
-`wazigb` is a static Linux executable that uses only Zig's self-hosted backends. It used to be called `wazigc`.
+`wazigb` uses only Zig's self-hosted backends. On Linux it is a static executable. It used to be called `wazigc`.
 
 ```sh
 ghr install wazig-dev/wazig/wazigb@v1.0.0-beta.2
 wazigb env
 ```
 
-It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for macOS and Windows do not work. On aarch64, `wazigb build test` does not work, but `wazigb test` does. It is built without LLVM, so it compiles more slowly than `wazig`: the first `wazigb build` of a new project takes about 25 seconds on a 16-core machine.
+It cannot compile C or C++ source or build projects that ask for LLVM, for example with `.use_llvm = true`. It cannot link musl libc, and the programs it builds for x86_64 macOS and for Windows do not work. It is built without LLVM, so it compiles more slowly than `wazig`: the first `wazigb build` of a new project takes about 25 seconds on a 16-core machine.
 
 ## `wazigi`
 

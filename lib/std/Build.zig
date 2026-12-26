@@ -777,9 +777,6 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
                 // is too immature to support it. Keep this logic in sync with `need_simple` in the
                 // default test runner implementation.
                 switch (exe.rootModuleTarget().cpu.arch) {
-                    // stage2_aarch64
-                    .aarch64,
-                    .aarch64_be,
                     // stage2_powerpc
                     .powerpc,
                     .powerpcle,

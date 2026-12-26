@@ -303,9 +303,7 @@ class Smoke:
         manifest = (project / "build.zig.zon").read_text(encoding="utf-8")
         self.expect(manifest, f'.minimum_zig_version = "{ZIG_VERSION}"')
         self.expect(self.run([*self.compiler, "build", "run"], cwd=project), "codebase")
-        # The self-hosted arm64 backend uses a test runner that `build` cannot talk to.
-        if not (self.flavor == "wazigb" and platform.machine() == "aarch64"):
-            self.run([*self.compiler, "build", "test"], cwd=project)
+        self.run([*self.compiler, "build", "test"], cwd=project)
 
     def static_libc(self) -> None:
         (self.work / "static.zig").write_text(STATIC_LIBC_ZIG, encoding="utf-8")

@@ -34,9 +34,9 @@ python3 scripts/package_wazigi_bundle.py \
   --out-dir dist
 ```
 
-## Building `wazigb` (`x86_64-linux` and `aarch64-linux`, without LLVM)
+## Building `wazigb` (`x86_64-linux`, `aarch64-linux`, and `aarch64-macos`, without LLVM)
 
-To build the native Linux self-hosted compiler (`wazigb`) using Zig's native backends (`-Denable-llvm=false -Duse-llvm=false`) and a host Zig 0.17.1 binary (`$HOST_ZIG`):
+To build the native self-hosted compiler (`wazigb`) using Zig's native backends (`-Denable-llvm=false -Duse-llvm=false`) and a host Zig 0.17.1 binary (`$HOST_ZIG`):
 
 ```sh
 # 1. Build fast stage3-host compiler (have_llvm=false)
@@ -48,8 +48,8 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
   -Dno-langref \
   -Dversion-string=0.17.1
 
-# 2. Build flat Linux release prefixes for x86_64-linux and aarch64-linux
-for TARGET in x86_64-linux aarch64-linux; do
+# 2. Build flat release prefixes
+for TARGET in x86_64-linux aarch64-linux aarch64-macos; do
   ZIG_LIB_DIR="$PWD/lib" ./stage3-host/bin/zig build \
     --prefix "stage3-${TARGET}" \
     -Dtarget="${TARGET}" \

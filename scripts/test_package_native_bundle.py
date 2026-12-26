@@ -105,12 +105,12 @@ class PackageNativeBundleTests(unittest.TestCase):
         glibc_hdr.write_text("/* glibc stubs */\n", encoding="utf-8")
         return prefix
 
-    def test_packages_wazigb_linux_bundles(self) -> None:
+    def test_packages_wazigb_bundles(self) -> None:
         version = "1.0.0-beta.2"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_dir = root / "dist"
-            for target in ("x86_64-linux", "aarch64-linux"):
+            for target in pkg.FLAVOR_TARGETS["wazigb"]:
                 prefix = self.make_fake_flat_prefix(root, target=target)
                 archive = pkg.package_bundle("wazigb", target, version, prefix, out_dir)
                 bundle_name = f"wazigb-{target}-{version}"
@@ -148,12 +148,12 @@ class PackageNativeBundleTests(unittest.TestCase):
                 self.assertIn(f"{bundle_name}/lib/std/std.zig", members)
                 self.assertEqual(list(out_dir.glob("*.minisig")), [])
 
-    def test_rejects_non_linux_targets_for_wazigb(self) -> None:
+    def test_rejects_unsupported_targets_for_wazigb(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            prefix = self.make_fake_flat_prefix(root, target="aarch64-macos")
-            with self.assertRaisesRegex(ValueError, "Unsupported target 'aarch64-macos' for flavor 'wazigb'"):
-                pkg.package_bundle("wazigb", "aarch64-macos", "1.0.0-beta.2", prefix, root / "dist")
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-macos")
+            with self.assertRaisesRegex(ValueError, "Unsupported target 'x86_64-macos' for flavor 'wazigb'"):
+                pkg.package_bundle("wazigb", "x86_64-macos", "1.0.0-beta.2", prefix, root / "dist")
 
     def test_rejects_wrong_elf_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
