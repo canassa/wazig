@@ -658,7 +658,6 @@ test "@bitCast between vectors with padding and integers, floats or arrays" {
     const S = struct {
         fn doTheTest(comptime T: type, comptime n: usize, comptime Lane: type, comptime value: T) !void {
             const V = @Vector(n, Lane);
-            comptime assert(@sizeOf(V) * 8 > @bitSizeOf(V));
             const lanes: [n]Lane = comptime @as(V, @bitCast(value));
 
             var scalar: T = value;

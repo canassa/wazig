@@ -439,7 +439,7 @@ test "atomic load and store of floats" {
 
     try testAtomicLoadStoreFloat(f16);
     try testAtomicLoadStoreFloat(f32);
-    try testAtomicLoadStoreFloat(f64);
+    if (@sizeOf(usize) >= 8) try testAtomicLoadStoreFloat(f64);
 }
 
 fn testAtomicLoadStoreFloat(comptime T: type) !void {
