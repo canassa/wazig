@@ -1,0 +1,77 @@
+name: aarch64 Backend CI
+
+# Builds the compiler without LLVM on arm64 Linux and macOS, and runs the behavior tests with the
+# self-hosted aarch64 backend.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/ci-aarch64.yml
+      - build.zig
+      - lib/**
+      - scripts/fetch_release_input.py
+      - src/**
+      - test/behavior.zig
+      - test/behavior/**
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-aarch64-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZIG_VERSION: "0.17.1"
+  VERSION: 0.0.0-ci.${{ github.run_number }}
+
+jobs:
+  aarch64:
+    name: aarch64 backend on ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-24.04-arm }
+          - { os: macos, runner: macos-15 }
+    env:
+      HOST: aarch64-${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned Zig
+        run: |
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-${HOST}-${ZIG_VERSION}.tar.xz"
+          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST}-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+
+      - name: Build the compiler without LLVM
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+            --prefix "$RUNNER_TEMP/stage3" \
+            --maxrss 16000000000 \
+            -Denable-llvm=false \
+            -Duse-llvm=true \
+            -Doptimize=ReleaseFast \
+            -Dno-langref \
+            -Dversion-string="$VERSION"
+
+      - name: Run the behavior tests with the self-hosted backend
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"
+          "$zig" test --zig-lib-dir lib -fno-llvm --show-builtin test/behavior.zig > "$RUNNER_TEMP/builtin.zig"
+          grep -F 'zig_backend = std.lang.CompilerBackend.stage2_aarch64;' "$RUNNER_TEMP/builtin.zig"
+          failed=0
+          for flags in "-ODebug" "-ODebug -fstrip" "-OReleaseFast" "-OReleaseFast -fstrip"; do
+            echo "::group::behavior $flags"
+            # shellcheck disable=SC2086
+            "$zig" test --zig-lib-dir lib -fno-llvm $flags test/behavior.zig || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"

@@ -2548,9 +2548,9 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 const int_ty: IntType = .fromType(cg, ty);
 
                 const result = switch (tag) {
-                    .add => try cg.intAdd(int_ty, lhs, rhs),
-                    .sub => try cg.intSub(int_ty, lhs, rhs),
-                    .mul => if (int_ty.bits >= 65 and int_ty.bits <= 128)
+                    .add, .add_optimized => try cg.intAdd(int_ty, lhs, rhs),
+                    .sub, .sub_optimized => try cg.intSub(int_ty, lhs, rhs),
+                    .mul, .mul_optimized => if (int_ty.bits >= 65 and int_ty.bits <= 128)
                         try cg.intMul128(
                             lhs,
                             rhs,
@@ -2560,14 +2560,14 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                         )
                     else
                         try cg.intMul(int_ty, lhs, rhs),
-                    .rem => try cg.intRem(int_ty, lhs, rhs),
-                    .mod => try cg.intMod(int_ty, lhs, rhs),
+                    .rem, .rem_optimized => try cg.intRem(int_ty, lhs, rhs),
+                    .mod, .mod_optimized => try cg.intMod(int_ty, lhs, rhs),
                     .max => try cg.intMax(int_ty, lhs, rhs),
                     .min => try cg.intMin(int_ty, lhs, rhs),
-                    .div_exact => try cg.intDiv(int_ty, lhs, rhs),
-                    .div_trunc => try cg.intDiv(int_ty, lhs, rhs),
-                    .div_floor => try cg.intDivFloor(int_ty, lhs, rhs),
-                    .div_ceil => try cg.intDivCeil(int_ty, lhs, rhs),
+                    .div_exact, .div_exact_optimized => try cg.intDiv(int_ty, lhs, rhs),
+                    .div_trunc, .div_trunc_optimized => try cg.intDiv(int_ty, lhs, rhs),
+                    .div_floor, .div_floor_optimized => try cg.intDivFloor(int_ty, lhs, rhs),
+                    .div_ceil, .div_ceil_optimized => try cg.intDivCeil(int_ty, lhs, rhs),
                     else => unreachable,
                 };
 
@@ -10560,21 +10560,21 @@ fn vecBinOp(
             const int_info = elem_ty.intInfo(zcu);
             const is_signed = int_info.signedness == .signed;
             switch (tag) {
-                .add, .add_wrap => return cg.emitBinSimd(ty, lhs, rhs, switch (int_info.bits) {
+                .add, .add_optimized, .add_wrap => return cg.emitBinSimd(ty, lhs, rhs, switch (int_info.bits) {
                     8 => .i8x16_add,
                     16 => .i16x8_add,
                     32 => .i32x4_add,
                     64 => .i64x2_add,
                     else => unreachable,
                 }),
-                .sub, .sub_wrap => return cg.emitBinSimd(ty, lhs, rhs, switch (int_info.bits) {
+                .sub, .sub_optimized, .sub_wrap => return cg.emitBinSimd(ty, lhs, rhs, switch (int_info.bits) {
                     8 => .i8x16_sub,
                     16 => .i16x8_sub,
                     32 => .i32x4_sub,
                     64 => .i64x2_sub,
                     else => unreachable,
                 }),
-                .mul, .mul_wrap => switch (int_info.bits) {
+                .mul, .mul_optimized, .mul_wrap => switch (int_info.bits) {
                     8 => {
                         var rhs_val = if (rhs == .stack) try rhs.toLocal(cg, ty) else rhs;
                         defer if (rhs == .stack) rhs_val.free(cg);
@@ -10712,9 +10712,9 @@ fn scalarizeVecBinOp(
         } else blk: {
             const int_ty: IntType = .fromType(cg, elem_ty);
             break :blk switch (tag) {
-                .add => try cg.intAdd(int_ty, lhs_elem_val, rhs_elem_val),
-                .sub => try cg.intSub(int_ty, lhs_elem_val, rhs_elem_val),
-                .mul => try cg.intMul(int_ty, lhs_elem_val, rhs_elem_val),
+                .add, .add_optimized => try cg.intAdd(int_ty, lhs_elem_val, rhs_elem_val),
+                .sub, .sub_optimized => try cg.intSub(int_ty, lhs_elem_val, rhs_elem_val),
+                .mul, .mul_optimized => try cg.intMul(int_ty, lhs_elem_val, rhs_elem_val),
                 .add_wrap => try cg.intWrap(int_ty, try cg.intAdd(int_ty, lhs_elem_val, rhs_elem_val)),
                 .sub_wrap => try cg.intWrap(int_ty, try cg.intSub(int_ty, lhs_elem_val, rhs_elem_val)),
                 .mul_wrap => try cg.intWrap(int_ty, try cg.intMul(int_ty, lhs_elem_val, rhs_elem_val)),
@@ -10722,11 +10722,11 @@ fn scalarizeVecBinOp(
                 .sub_sat => try cg.intSubSat(int_ty, lhs_elem_val, rhs_elem_val),
                 .mul_sat => try cg.intMulSat(int_ty, lhs_elem_val, rhs_elem_val),
                 .shl_sat => try cg.intShlSat(int_ty, lhs_elem_val, rhs_elem_val),
-                .div_exact, .div_trunc => try cg.intDiv(int_ty, lhs_elem_val, rhs_elem_val),
-                .div_floor => try cg.intDivFloor(int_ty, lhs_elem_val, rhs_elem_val),
-                .div_ceil => try cg.intDivCeil(int_ty, lhs_elem_val, rhs_elem_val),
-                .rem => try cg.intRem(int_ty, lhs_elem_val, rhs_elem_val),
-                .mod => try cg.intMod(int_ty, lhs_elem_val, rhs_elem_val),
+                .div_exact, .div_exact_optimized, .div_trunc, .div_trunc_optimized => try cg.intDiv(int_ty, lhs_elem_val, rhs_elem_val),
+                .div_floor, .div_floor_optimized => try cg.intDivFloor(int_ty, lhs_elem_val, rhs_elem_val),
+                .div_ceil, .div_ceil_optimized => try cg.intDivCeil(int_ty, lhs_elem_val, rhs_elem_val),
+                .rem, .rem_optimized => try cg.intRem(int_ty, lhs_elem_val, rhs_elem_val),
+                .mod, .mod_optimized => try cg.intMod(int_ty, lhs_elem_val, rhs_elem_val),
                 .max => try cg.intMax(int_ty, lhs_elem_val, rhs_elem_val),
                 .min => try cg.intMin(int_ty, lhs_elem_val, rhs_elem_val),
                 .shl => try cg.intWrap(int_ty, try cg.intShl(int_ty, lhs_elem_val, rhs_elem_val)),
