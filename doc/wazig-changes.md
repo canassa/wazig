@@ -411,6 +411,7 @@ Fixes HTTPS over HTTP `CONNECT` proxy tunnels and `/etc/resolv.conf` parsing for
 - **Linker and incremental compilation:** Mach-O, DWARF, and incremental fixes.
 - **Standard library:** faster `std.mem.eql` and linear searches.
 - **Test runner:** the aarch64 backend uses the full test runner, so `zig build test` works with it (`lib/compiler/test_runner.zig`, `lib/std/Build.zig`).
+- **CI:** `ci-aarch64.yml` runs the behavior tests with the aarch64 backend on arm64 Linux, and builds the behavior tests and `wazigb` for aarch64-macos there too. Pull requests need no macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to `main`, or when the workflow is started by hand.
 
 ### Affected Files
 - `src/codegen/aarch64.zig`, `src/codegen/aarch64/`, `src/codegen/x86_64/`, `src/codegen.zig`, `src/codegen/wasm/CodeGen.zig`
