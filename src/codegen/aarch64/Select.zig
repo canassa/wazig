@@ -1,5 +1,6 @@
 pt: Zcu.PerThread,
 target: *const std.Target,
+optimize_mode: std.lang.Optimize,
 air: Air,
 nav_index: InternPool.Nav.Index,
 /// The function whose code is being selected, for debug info: the inlined
@@ -18,6 +19,10 @@ loop_live: struct {
 dom_start: u32,
 dom_len: u32,
 dom: std.ArrayList(DomInt),
+promotion: Promotion = .{},
+/// Loads and stores that may access memory through the operand of their
+/// constant offset pointer (`analyzeOffsetAccess`).
+offset_accesses: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
 // Wip Mir
 saved_registers: std.enums.EnumSet(Register.Alias),
@@ -36,6 +41,10 @@ literal_relocs: std.ArrayList(codegen.aarch64.Mir.Reloc.Literal),
 // Stack Frame
 returns: bool,
 tail_branches: std.ArrayList(u32) = .empty,
+/// The label of the newest unconditional branch that is a placeholder: a
+/// loop repeat until the loop is finished (`Loop.branch`), or a tail call's
+/// branch to the epilogue until `layout`.
+branch_placeholder: ?u32 = null,
 /// Where the stack arguments passed to this function start, once known.
 incoming_stack_args: ?Value.Indirect = null,
 incoming_stack_size: u24 = 0,
@@ -59,7 +68,14 @@ values: std.ArrayList(Value),
 
 pub const LiveRegisters = std.enums.EnumArray(Register.Alias, Value.Index);
 
-pub const Error = codegen.Error;
+pub const Error = codegen.Error || error{
+    /// Registers reserved for promoted locals and pinned values got in the
+    /// way of selecting the function; nothing was reported. `generate` selects
+    /// it again without promotion.
+    RetryWithoutPromotion,
+};
+
+pub const Promotion = @import("Promotion.zig");
 
 pub const Block = struct {
     live_registers: LiveRegisters,
@@ -107,6 +123,7 @@ pub const Loop = struct {
         try isel.instructions.ensureUnusedCapacity(isel.pt.zcu.gpa, 1);
         const repeat_list_tail = target_loop.repeat_list;
         target_loop.repeat_list = @intCast(isel.instructions.items.len);
+        isel.branch_placeholder = target_loop.repeat_list;
         isel.instructions.appendAssumeCapacity(@bitCast(repeat_list_tail));
         try isel.merge(&target_loop.live_registers, .{});
     }
@@ -134,6 +151,8 @@ pub fn deinit(isel: *Select) void {
     isel.loop_live.set.deinit(gpa);
     isel.loop_live.list.deinit(gpa);
     isel.dom.deinit(gpa);
+    isel.promotion.deinit(gpa);
+    isel.offset_accesses.deinit(gpa);
 
     isel.tail_branches.deinit(gpa);
     isel.instructions.deinit(gpa);
@@ -151,7 +170,9 @@ pub fn deinit(isel: *Select) void {
     isel.* = undefined;
 }
 
-pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
+/// Analyzes `air_body`, the function's body when `outermost`, else a body
+/// nested in it.
+pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index, outermost: bool) !void {
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
     const gpa = zcu.gpa;
@@ -277,6 +298,18 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             isel.stack_align = isel.stack_align.maxStrict(ty.ptrAlignment(zcu));
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
+            if (ty.childType(zcu).abiSize(zcu) <= 16) {
+                try isel.promotion.stored_once.putNoClobber(gpa, air_inst_index, .{ .value = null, .valid = true });
+                try isel.promotion.stored_once_ptrs.putNoClobber(gpa, air_inst_index, .{ .local = @intCast(isel.promotion.stored_once.count() - 1), .offset = 0 });
+            }
+            if (isel.promotableType(ty.childType(zcu))) |is_vector| try isel.promotion.locals.putNoClobber(gpa, air_inst_index, .{
+                .weight = 0,
+                .epoch = 0,
+                .escaped = false,
+                .in_loop = false,
+                .is_vector = is_vector,
+                .ra = .zr,
+            });
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -308,6 +341,8 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
         },
         .assembly => {
             const ty_pl = air_data[@backingInt(air_inst_index)].ty_pl;
+            try isel.analyzeAsmRegisters(air_inst_index);
+
             const unwrapped_asm = isel.air.unwrapAsm(air_inst_index);
             for (unwrapped_asm.inputs) |operand| try isel.analyzeUse(operand);
             for (unwrapped_asm.outputs) |operand| if (operand != .none) try isel.analyzeUse(operand);
@@ -324,7 +359,6 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
         .byte_swap,
         .bit_reverse,
         .abs,
-        .load,
         .fptrunc,
         .fpext,
         .int_cast,
@@ -362,8 +396,57 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
         => {
             const ty_op = air_data[@backingInt(air_inst_index)].ty_op;
 
-            try isel.analyzeUse(ty_op.operand);
+            try isel.analyzeDerivedUse(air_inst_index, ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
+
+            air_body_index += 1;
+            air_inst_index = air_body[air_body_index];
+            continue :air_tag air_tags[@backingInt(air_inst_index)];
+        },
+        .load => {
+            const ty_op = air_data[@backingInt(air_inst_index)].ty_op;
+
+            const stored_once_load = try isel.analyzeStoredOnceLoad(air_inst_index, ty_op.operand);
+            if (isel.promotableLocalIndex(ty_op.operand)) |local_index| {
+                const local = &isel.promotion.locals.values()[local_index];
+                local.weight +|= Promotion.useWeight(isel.active_loops.items.len);
+                if (isel.active_loops.items.len > 0) local.in_loop = true;
+                try isel.promotion.local_loads.putNoClobber(gpa, air_inst_index, .{
+                    .local = @intCast(local_index),
+                    .epoch = local.epoch,
+                    .aliasable = true,
+                });
+                _ = try isel.analyzeLiveness(ty_op.operand);
+            } else if (stored_once_load) {
+                _ = try isel.analyzeLiveness(ty_op.operand);
+            } else {
+                try isel.analyzeOffsetAccess(air_inst_index, ty_op.operand);
+                try isel.analyzeUse(ty_op.operand);
+            }
+            try isel.def_order.putNoClobber(gpa, air_inst_index, {});
+
+            air_body_index += 1;
+            air_inst_index = air_body[air_body_index];
+            continue :air_tag air_tags[@backingInt(air_inst_index)];
+        },
+        .store, .store_safe => {
+            const bin_op = air_data[@backingInt(air_inst_index)].bin_op;
+
+            try isel.analyzeUse(bin_op.rhs);
+            const stored_once_store = isel.analyzeStoredOnceStore(bin_op.lhs, bin_op.rhs, outermost);
+            if (isel.promotableLocalIndex(bin_op.lhs)) |local_index| {
+                const local = &isel.promotion.locals.values()[local_index];
+                local.weight +|= Promotion.useWeight(isel.active_loops.items.len);
+                if (isel.active_loops.items.len > 0) local.in_loop = true;
+                // Loads before this store can no longer stand for the local.
+                local.epoch += 1;
+                _ = try isel.analyzeLiveness(bin_op.lhs);
+            } else if (stored_once_store) {
+                _ = try isel.analyzeLiveness(bin_op.lhs);
+            } else {
+                try isel.analyzeOffsetAccess(air_inst_index, bin_op.lhs);
+                try isel.analyzeUse(bin_op.lhs);
+            }
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -388,8 +471,18 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
                     }
                 }
             }
-            try isel.analyzeUse(ty_op.operand);
+            try isel.analyzeDerivedUse(air_inst_index, ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
+            // A bit cast between integers of the same size (`usize` to `u64`
+            // in `for` loops) is the same value: it shares its operand's.
+            if (air_tags[@backingInt(air_inst_index)] == .bit_cast) if (ty_op.operand.toIndex()) |operand_inst| {
+                const operand_ty = isel.air.typeOf(ty_op.operand, ip);
+                // Other widths are extended by signedness.
+                if (ty_op.ty.isAbiInt(zcu) and operand_ty.isAbiInt(zcu) and
+                    ty_op.ty.intInfo(zcu).bits == operand_ty.intInfo(zcu).bits and
+                    (ty_op.ty.intInfo(zcu).bits == 32 or ty_op.ty.intInfo(zcu).bits == 64))
+                    try isel.promotion.casts.putNoClobber(gpa, air_inst_index, isel.promotion.casts.get(operand_inst) orelse operand_inst);
+            };
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -406,14 +499,14 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             const result_ty = air_body_block.ty.toIntern();
 
             if (result_ty == .noreturn_type) {
-                try isel.analyze(air_body_block.body);
+                try isel.analyze(air_body_block.body, false);
 
                 air_body_index += 1;
                 break :air_tag;
             }
 
             assert(!(try isel.blocks.getOrPut(gpa, air_inst_index)).found_existing);
-            try isel.analyze(air_body_block.body);
+            try isel.analyze(air_body_block.body, false);
             const block_entry = isel.blocks.pop().?;
             assert(block_entry.key == air_inst_index);
 
@@ -440,7 +533,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
                 .repeat_list = undefined,
             });
             try isel.dom.appendNTimes(gpa, 0, @divCeil(isel.dom_len, @bitSizeOf(DomInt)));
-            try isel.analyze(air_body_block.body);
+            try isel.analyze(air_body_block.body, false);
             for (
                 isel.dom.items[initial_dom_start..].ptr,
                 isel.dom.items[isel.dom_start..][0..@divCeil(initial_dom_len, @bitSizeOf(DomInt))],
@@ -460,6 +553,10 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             air_body_index += 1;
         },
+        // The backend emits no variable locations, so `dbg_var_ptr` is not a
+        // use of the pointer: a stored-once local's store is dropped and a
+        // promoted local has no memory at all (`selectStore`). Emitting
+        // locations requires treating it as an escaping use first.
         .breakpoint, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .c_va_end => {
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -593,8 +690,8 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             try isel.analyzeUse(cond_br.condition);
 
-            try isel.analyze(cond_br.then_body);
-            try isel.analyze(cond_br.else_body);
+            try isel.analyze(cond_br.then_body, false);
+            try isel.analyze(cond_br.else_body, false);
 
             air_body_index += 1;
         },
@@ -604,8 +701,8 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.analyzeUse(switch_br.operand);
 
             var cases_it = switch_br.iterateCases();
-            while (cases_it.next()) |case| try isel.analyze(case.body);
-            if (switch_br.else_body_len > 0) try isel.analyze(cases_it.elseBody());
+            while (cases_it.next()) |case| try isel.analyze(case.body, false);
+            if (switch_br.else_body_len > 0) try isel.analyze(cases_it.elseBody(), false);
 
             air_body_index += 1;
         },
@@ -630,8 +727,8 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.dom.appendNTimes(gpa, 0, @divCeil(isel.dom_len, @bitSizeOf(DomInt)));
 
             var cases_it = switch_br.iterateCases();
-            while (cases_it.next()) |case| try isel.analyze(case.body);
-            if (switch_br.else_body_len > 0) try isel.analyze(cases_it.elseBody());
+            while (cases_it.next()) |case| try isel.analyze(case.body, false);
+            if (switch_br.else_body_len > 0) try isel.analyze(cases_it.elseBody(), false);
 
             for (
                 isel.dom.items[initial_dom_start..].ptr,
@@ -654,7 +751,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             const unwrapped_try = isel.air.unwrapTry(air_inst_index);
 
             try isel.analyzeUse(unwrapped_try.error_union);
-            try isel.analyze(unwrapped_try.else_body);
+            try isel.analyze(unwrapped_try.else_body, false);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
             air_body_index += 1;
@@ -665,7 +762,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             const unwrapped_try = isel.air.unwrapTryPtr(air_inst_index);
 
             try isel.analyzeUse(unwrapped_try.error_union_ptr);
-            try isel.analyze(unwrapped_try.else_body);
+            try isel.analyze(unwrapped_try.else_body, false);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
             air_body_index += 1;
@@ -690,8 +787,6 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             air_body_index += 1;
         },
-        .store,
-        .store_safe,
         .set_union_tag,
         .memset,
         .memset_safe,
@@ -715,7 +810,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             const ty_pl = air_data[@backingInt(air_inst_index)].ty_pl;
             const extra = isel.air.extraData(Air.StructField, ty_pl.payload).data;
 
-            try isel.analyzeUse(extra.struct_operand);
+            try isel.analyzeDerivedUse(air_inst_index, extra.struct_operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
             air_body_index += 1;
@@ -728,12 +823,15 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.analyzeUse(ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
-            if (ty_op.operand.toIndex() != null) {
+            if (ty_op.operand.toIndex()) |operand_inst| if (isel.promotion.stored_once_loads.contains(operand_inst)) {
+                // The operand's value is decided at the end of analysis.
+                try isel.promotion.slice_fields.append(gpa, .{ air_inst_index, 8 });
+            } else {
                 const slice_vi = try isel.use(ty_op.operand);
                 var len_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 8, 8);
                 if (try len_part_it.only(isel)) |len_part_vi|
                     try isel.live_values.putNoClobber(gpa, air_inst_index, len_part_vi.ref(isel));
-            }
+            };
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -745,12 +843,14 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.analyzeUse(ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
-            if (ty_op.operand.toIndex() != null) {
+            if (ty_op.operand.toIndex()) |operand_inst| if (isel.promotion.stored_once_loads.contains(operand_inst)) {
+                try isel.promotion.slice_fields.append(gpa, .{ air_inst_index, 0 });
+            } else {
                 const slice_vi = try isel.use(ty_op.operand);
                 var ptr_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 0, 8);
                 if (try ptr_part_it.only(isel)) |ptr_part_vi|
                     try isel.live_values.putNoClobber(gpa, air_inst_index, ptr_part_vi.ref(isel));
-            }
+            };
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -891,8 +991,119 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
     isel.def_order.shrinkRetainingCapacity(initial_def_order_len);
 }
 
+/// Records the registers that the inline assembly `inst` names in its
+/// constraints or clobbers. Invalid ones are reported when it is selected.
+fn analyzeAsmRegisters(isel: *Select, inst: Air.Inst.Index) !void {
+    const unwrapped_asm = isel.air.unwrapAsm(inst);
+    var it = unwrapped_asm.iterateOutputs();
+    while (it.next()) |output| {
+        if (!std.mem.startsWith(u8, output.constraint, "=")) continue;
+        const reg = asmConstraintRegister(asmConstraintAlternative(output.constraint["=".len..])) orelse continue;
+        isel.promotion.asm_registers.insert((reg orelse continue).alias);
+    }
+    it = unwrapped_asm.iterateInputs();
+    while (it.next()) |input| {
+        const reg = asmConstraintRegister(asmConstraintAlternative(input.constraint)) orelse continue;
+        isel.promotion.asm_registers.insert((reg orelse continue).alias);
+    }
+    var clobbers_bigint_buf: Constant.BigIntSpace = undefined;
+    var clobber_it = isel.asmClobbers(unwrapped_asm.clobbers, &clobbers_bigint_buf);
+    while (try clobber_it.next()) |clobber| isel.promotion.asm_registers.insert(clobber.ra);
+}
+
 fn analyzeUse(isel: *Select, air_ref: Air.Inst.Ref) !void {
-    const air_inst_index = air_ref.toIndex() orelse return;
+    const use_inst = air_ref.toIndex() orelse return;
+    // A pointer into a stored-once local escapes, unless it is used by a
+    // load (`analyzeStoredOnceLoad`) or derives another such pointer
+    // (`analyzeDerivedUse`).
+    if (isel.promotion.stored_once_ptrs.get(use_inst)) |ptr| isel.promotion.stored_once.values()[ptr.local].valid = false;
+    return isel.analyzeNonEscapingUse(use_inst);
+}
+
+/// A use of `use_inst` that does not make it escape if it is a pointer into
+/// a stored-once local.
+fn analyzeNonEscapingUse(isel: *Select, use_inst: Air.Inst.Index) !void {
+    const crosses_loop = try isel.analyzeLiveness(use_inst.toRef());
+    // A cast that shares its operand's value is a use of the operand, and so
+    // is a load of a stored-once local a use of the stored value.
+    const air_inst_index = switch (isel.air.instructions.items(.tag)[@backingInt(use_inst)]) {
+        else => use_inst,
+        .bit_cast => isel.promotion.casts.get(use_inst) orelse use_inst,
+        .load => if (isel.promotion.stored_once_loads.get(use_inst)) |ptr|
+            isel.promotion.stored_once.values()[ptr.local].value.?
+        else
+            use_inst,
+    };
+
+    // Promoted locals
+    switch (isel.air.instructions.items(.tag)[@backingInt(air_inst_index)]) {
+        else => {},
+        // Any use other than as the pointer of a load or store escapes.
+        .alloc => if (isel.promotion.locals.getPtr(air_inst_index)) |local| {
+            local.escaped = true;
+        },
+        .load => isel.analyzePromotedLoadUse(air_inst_index, crosses_loop),
+    }
+    // A later store can still show that the local is not stored once, and
+    // then this load is selected as a load whose result is used here.
+    if (air_inst_index != use_inst and isel.air.instructions.items(.tag)[@backingInt(use_inst)] == .load)
+        isel.analyzePromotedLoadUse(use_inst, crosses_loop);
+    if (crosses_loop) try isel.analyzePinnedValue(air_inst_index);
+}
+
+/// A use of the result of `load_inst`, which may load a promoted local.
+fn analyzePromotedLoadUse(isel: *Select, load_inst: Air.Inst.Index, crosses_loop: bool) void {
+    const load = isel.promotion.local_loads.getPtr(load_inst) orelse return;
+    if (crosses_loop or load.epoch != isel.promotion.locals.values()[load.local].epoch)
+        load.aliasable = false;
+}
+
+/// Counts a use in a loop of a value defined outside it.
+fn analyzePinnedValue(isel: *Select, inst: Air.Inst.Index) !void {
+    const zcu = isel.pt.zcu;
+    const gop = try isel.promotion.pinned_values.getOrPut(zcu.gpa, inst);
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{ .weight = 0, .is_vector = false, .pair = false, .ra = .zr, .ra2 = .zr };
+        const class: enum { ineligible, general, vector } = class: switch (isel.air.instructions.items(.tag)[@backingInt(inst)]) {
+            // Addresses of locals are rematerialized; these alias parts of
+            // other values; this one lives in a stack slot.
+            .alloc, .ret_ptr, .slice_len, .slice_ptr, .loop_switch_br => .ineligible,
+            else => {
+                // A constant offset from a local is a stack address too.
+                var root = inst;
+                while (isel.constantOffsetPointer(root)) |base| {
+                    root = base[0].toIndex() orelse break;
+                    switch (isel.air.instructions.items(.tag)[@backingInt(root)]) {
+                        else => {},
+                        .alloc, .ret_ptr => break :class .ineligible,
+                    }
+                }
+                const ty = isel.air.typeOfIndex(inst, &zcu.intern_pool);
+                if (ty.isSlice(zcu)) {
+                    gop.value_ptr.pair = true;
+                    break :class .general;
+                }
+                const is_vector = isel.promotableType(ty) orelse break :class .ineligible;
+                break :class if (is_vector) .vector else .general;
+            },
+        };
+        switch (class) {
+            .ineligible => {
+                gop.value_ptr.weight = std.math.maxInt(u32);
+                return;
+            },
+            .general => {},
+            .vector => gop.value_ptr.is_vector = true,
+        }
+    }
+    if (gop.value_ptr.weight == std.math.maxInt(u32)) return;
+    gop.value_ptr.weight = @min(gop.value_ptr.weight +| Promotion.useWeight(isel.active_loops.items.len), std.math.maxInt(u32) - 1);
+}
+
+/// Records loop liveness of a use; returns whether the use is in a loop
+/// that does not contain the definition.
+fn analyzeLiveness(isel: *Select, air_ref: Air.Inst.Ref) !bool {
+    const air_inst_index = air_ref.toIndex() orelse return false;
     const def_order_index = isel.def_order.getIndex(air_inst_index).?;
 
     // Loop liveness
@@ -908,11 +1119,172 @@ fn analyzeUse(isel: *Select, air_ref: Air.Inst.Ref) !void {
         const loop_live_gop =
             try isel.loop_live.set.getOrPut(isel.pt.zcu.gpa, .{ active_loop, air_inst_index });
         if (!loop_live_gop.found_existing) active_loop.get(isel).live += 1;
+        return true;
     }
+    return false;
 }
 
-/// Copies a value of `size` bytes from `src_ra` to `dst_ra`, registers of
-/// either class.
+/// The use of `operand` by `inst`, which may derive a constant offset
+/// pointer into a stored-once local.
+fn analyzeDerivedUse(isel: *Select, inst: Air.Inst.Index, operand: Air.Inst.Ref) !void {
+    const operand_inst = operand.toIndex() orelse return;
+    const ptr = isel.promotion.stored_once_ptrs.get(operand_inst) orelse return isel.analyzeUse(operand);
+    derive: {
+        if (!isel.promotion.stored_once.values()[ptr.local].valid) break :derive;
+        if (isel.promotion.stored_once.values()[ptr.local].value == null) break :derive;
+        switch (isel.air.instructions.items(.tag)[@backingInt(inst)]) {
+            else => break :derive,
+            .bit_cast,
+            .ptr_cast,
+            .struct_field_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            => {},
+        }
+        const base, const offset = isel.constantOffsetPointer(inst) orelse break :derive;
+        assert(base.toIndex() == operand_inst);
+        try isel.promotion.stored_once_ptrs.putNoClobber(isel.pt.zcu.gpa, inst, .{ .local = ptr.local, .offset = ptr.offset + offset });
+        return isel.analyzeNonEscapingUse(operand_inst);
+    }
+    return isel.analyzeUse(operand);
+}
+
+/// Records a load through a pointer into a stored-once local; returns whether
+/// it is one, so that the pointer does not escape.
+fn analyzeStoredOnceLoad(isel: *Select, inst: Air.Inst.Index, ptr_ref: Air.Inst.Ref) !bool {
+    const zcu = isel.pt.zcu;
+    const ptr_inst = ptr_ref.toIndex() orelse return false;
+    const ptr = isel.promotion.stored_once_ptrs.get(ptr_inst) orelse return false;
+    const local = &isel.promotion.stored_once.values()[ptr.local];
+    const ptr_info = isel.air.typeOf(ptr_ref, &zcu.intern_pool).ptrInfo(zcu);
+    if (!local.valid or local.value == null or ptr_info.flags.is_volatile or
+        ptr_info.flags.vector_index != .none or ptr_info.packed_offset.host_size > 0)
+    {
+        local.valid = false;
+        return false;
+    }
+    try isel.promotion.stored_once_loads.putNoClobber(zcu.gpa, inst, ptr);
+    // The load is a use of the stored value here.
+    if (try isel.analyzeLiveness(local.value.?.toRef())) try isel.analyzePinnedValue(local.value.?);
+    return true;
+}
+
+/// Records a store to a stored-once local, in the function's outermost body
+/// if `outermost`; returns whether it is the store that makes it one, so that
+/// the pointer does not escape.
+fn analyzeStoredOnceStore(isel: *Select, ptr_ref: Air.Inst.Ref, src_ref: Air.Inst.Ref, outermost: bool) bool {
+    const ptr_inst = ptr_ref.toIndex() orelse return false;
+    const local_index = isel.promotion.stored_once.getIndex(ptr_inst) orelse return false;
+    const local = &isel.promotion.stored_once.values()[local_index];
+    // The store must come first and dominate every load: the function's
+    // outermost body.
+    if (local.valid and local.value == null and outermost) {
+        if (src_ref.toIndex()) |src_inst| {
+            local.value = src_inst;
+            return true;
+        }
+    }
+    local.valid = false;
+    return false;
+}
+
+/// The value of `inst` after analysis: shared with another instruction's if
+/// it is a load of a stored-once local, a cast or a field of a slice.
+fn sharedValue(isel: *Select, inst: Air.Inst.Index) !Value.Index {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = zcu.gpa;
+    if (isel.live_values.get(inst)) |vi| return vi;
+    const air_data = isel.air.instructions.items(.data)[@backingInt(inst)];
+    const shared_vi: Value.Index = shared: switch (isel.air.instructions.items(.tag)[@backingInt(inst)]) {
+        else => return isel.use(inst.toRef()),
+        .bit_cast => if (isel.promotion.casts.get(inst)) |operand_inst|
+            break :shared try isel.sharedValue(operand_inst)
+        else
+            return isel.use(inst.toRef()),
+        .slice_len, .slice_ptr => |tag| {
+            const operand = air_data.ty_op.operand;
+            const slice_vi = try isel.sharedValue(operand.toIndex() orelse return isel.use(inst.toRef()));
+            var part_it = slice_vi.field(isel.air.typeOf(operand, ip), if (tag == .slice_len) 8 else 0, 8);
+            break :shared try part_it.only(isel) orelse return isel.use(inst.toRef());
+        },
+        .load => {
+            const ptr = isel.promotion.stored_once_loads.get(inst) orelse return isel.use(inst.toRef());
+            const local = &isel.promotion.stored_once.values()[ptr.local];
+            if (!local.valid) return isel.use(inst.toRef());
+            const value_inst = local.value.?;
+            const load_size = isel.air.typeOfIndex(inst, ip).abiSize(zcu);
+            if (load_size == 0) return isel.use(inst.toRef());
+            const value_vi = try isel.sharedValue(value_inst);
+            const load_ty = isel.air.typeOfIndex(inst, ip);
+            if (ptr.offset == 0 and load_ty.toIntern() == isel.air.typeOfIndex(value_inst, ip).toIntern())
+                break :shared value_vi;
+            // Narrower parts carry signedness of their own.
+            if (load_size == 4 or load_size == 8) {
+                var part_it = value_vi.field(isel.air.typeOfIndex(value_inst, ip), ptr.offset, load_size);
+                // A float field of a value in general registers is a general
+                // register part, but users of a float take a vector register.
+                const load_is_vector = Value.isVectorSize(load_size) and
+                    CallAbiIterator.homogeneousAggregateBaseType(zcu, load_ty.toIntern()) != null;
+                if (try part_it.only(isel)) |part_vi| if (part_vi.position(isel)[1] == load_size and
+                    part_vi.isVector(isel) == load_is_vector)
+                    break :shared part_vi;
+            }
+            // The store stays: this load reads memory.
+            local.valid = false;
+            return isel.use(inst.toRef());
+        },
+    };
+    if (isel.air.instructions.items(.tag)[@backingInt(inst)] == .load and
+        !isel.promotion.shared_loads.contains(inst)) try isel.promotion.shared_loads.putNoClobber(gpa, inst, {});
+    try isel.live_values.putNoClobber(gpa, inst, shared_vi.ref(isel));
+    return shared_vi;
+}
+
+fn promotableLocalIndex(isel: *Select, ptr_ref: Air.Inst.Ref) ?usize {
+    const ptr_inst = ptr_ref.toIndex() orelse return null;
+    if (isel.air.instructions.items(.tag)[@backingInt(ptr_inst)] != .alloc) return null;
+    return isel.promotion.locals.getIndex(ptr_inst);
+}
+
+/// The register of the promoted local that `ptr_ref` points to, if any.
+fn promotedLocalRegister(isel: *Select, ptr_ref: Air.Inst.Ref) ?Register.Alias {
+    if (!isel.promotion.enabled) return null;
+    const local = isel.promotion.locals.get(ptr_ref.toIndex() orelse return null) orelse return null;
+    return switch (local.ra) {
+        .zr => null,
+        else => |ra| ra,
+    };
+}
+
+/// Whether a local of type `ty` can be promoted to a register, and if so
+/// whether it is a vector register.
+fn promotableType(isel: *Select, ty: ZigType) ?bool {
+    const zcu = isel.pt.zcu;
+    const size = ty.abiSize(zcu);
+    if (size == 0 or size > 8) return null;
+    // The same register class `use` gives the loaded value.
+    const is_vector = Value.isVectorSize(size) and
+        CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+    switch (ty.zigTypeTag(zcu)) {
+        else => return null,
+        .int, .bool, .@"enum", .error_set => {},
+        .pointer => if (ty.isSlice(zcu)) return null,
+        .optional => if (!ty.optionalReprIsPayload(zcu)) return null,
+        .float => switch (ty.floatBits(isel.target)) {
+            else => return null,
+            16, 32, 64 => if (!is_vector) return null,
+        },
+    }
+    if (is_vector and ty.zigTypeTag(zcu) != .float) return null;
+    return is_vector;
+}
+
+/// Copies a promoted local between its register and another of the same class.
 pub fn pinnedMove(isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias, size: u64) !void {
     if (dst_ra == src_ra) return;
     // A value can be live in either register class.
@@ -945,8 +1317,50 @@ pub fn pinnedMove(isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias,
     });
 }
 
-/// Completes the analysis of the function.
-pub fn finishAnalysis(isel: *Select) !void {
+/// Whether the value stored by the instruction after `preceding` is defined
+/// right before it, so that defining it in a promoted local's register does
+/// not hide the local from anything in between.
+fn pinnedStoreSourceAdjacent(isel: *Select, preceding: []const Air.Inst.Index, src_ref: Air.Inst.Ref) bool {
+    const src_inst = src_ref.toIndex() orelse return false;
+    const air_tags = isel.air.instructions.items(.tag);
+    var index = preceding.len;
+    while (index > 0) {
+        index -= 1;
+        const inst = preceding[index];
+        switch (air_tags[@backingInt(inst)]) {
+            else => {},
+            .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .alloc => continue,
+        }
+        if (inst != src_inst) return false;
+        // A value shared with an earlier instruction (`sharedValue`) is
+        // defined there, not here.
+        if (isel.promotion.casts.contains(inst) or isel.promotion.shared_loads.contains(inst)) return false;
+        // A result defined by a nested body is written where that body
+        // leaves, which may be anywhere in it.
+        return switch (air_tags[@backingInt(inst)]) {
+            else => true,
+            // These share the part of the slice they read when it is one,
+            // which is then defined with the slice.
+            .slice_len, .slice_ptr => if (isel.live_values.get(inst)) |vi| vi.parent(isel) != .value else true,
+            .block,
+            .dbg_inline_block,
+            .loop,
+            .loop_switch_br,
+            .@"try",
+            .try_cold,
+            .try_ptr,
+            .try_ptr_cold,
+            => false,
+        };
+    }
+    return false;
+}
+
+/// Completes the analysis of the function. With `promote`, locals and loop
+/// invariants may be promoted to registers; naked functions, which save no
+/// registers, and the fallback after `error.RetryWithoutPromotion` select
+/// without it.
+pub fn finishAnalysis(isel: *Select, promote: bool) !void {
     const gpa = isel.pt.zcu.gpa;
 
     // Loop Liveness
@@ -974,10 +1388,39 @@ pub fn finishAnalysis(isel: *Select) !void {
         assert(!invalid_gop.found_existing);
         invalid_gop.value_ptr.live = loop_live_len;
     }
+
+    // Loads of stored-once locals share the stored value, or the part of it
+    // they load; casts share their operand's value; `slice_len`/`slice_ptr`
+    // of those loads a part of it. Each is resolved on demand, since one can
+    // be the operand of another. This comes first: a local one of whose loads
+    // cannot share is not stored-once after all, and may be promoted.
+    for (isel.promotion.stored_once_loads.keys()) |load_inst| _ = try isel.sharedValue(load_inst);
+    var cast_it = isel.promotion.casts.keyIterator();
+    while (cast_it.next()) |cast_inst| _ = try isel.sharedValue(cast_inst.*);
+    for (isel.promotion.slice_fields.items) |slice_field| _ = try isel.sharedValue(slice_field[0]);
+
+    if (promote) {
+        isel.promotion.enabled = true;
+        Promotion.promoteLocals(isel);
+        // A load of a promoted local whose value analysis or sharing created
+        // already prefers the local's register, as `use` makes the others.
+        var load_it = isel.promotion.local_loads.iterator();
+        while (load_it.next()) |load_entry| {
+            const load_inst = load_entry.key_ptr.*;
+            const load = load_entry.value_ptr;
+            if (!load.aliasable or isel.promotion.shared_loads.contains(load_inst)) continue;
+            const local = isel.promotion.locals.values()[load.local];
+            if (local.ra == .zr) continue;
+            const vi = isel.live_values.get(load_inst) orelse continue;
+            if (vi.hint(isel) == null) vi.setHint(isel, local.ra);
+        }
+    }
 }
 
-/// Selects `air_body`.
-pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
+/// Selects `air_body`. For the body of a `block`, `block_pred` is the
+/// instruction before the block (debug statements skipped): a safety check is
+/// a comparison followed by a block whose body is the conditional branch on it.
+pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.Inst.Index) Error!void {
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
     const gpa = zcu.gpa;
@@ -1296,7 +1739,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .bit_and, .bit_or, .xor => |air_tag| {
-            try isel.selectBitwise(air.inst_index, air_tag);
+            try isel.selectBitwise(air.inst_index, air_tag, air.body[0..air.body_index]);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .shl_sat => {
@@ -1312,11 +1755,25 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .not => |air_tag| {
-            if (isel.live_values.fetchRemove(air.inst_index)) |res_vi| {
+            if (isel.live_values.fetchRemove(air.inst_index)) |res_vi| unused: {
                 defer res_vi.value.deref(isel);
 
                 const ty_op = air.data(air.inst_index).ty_op;
                 const ty = ty_op.ty;
+                if (ty.isVector(zcu)) {
+                    const arrangement = isel.simdIntArrangement(ty) orelse
+                        return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                    const bytes: Register.Arrangement = switch (arrangement.size()) {
+                        .double => .@"8b",
+                        .quad => .@"16b",
+                    };
+                    const res_def = try isel.defVector(res_vi.value) orelse break :unused;
+                    defer res_def.finish(isel);
+                    const src_mat = try (try isel.use(ty_op.operand)).matReg(isel);
+                    try isel.emit(.not(res_def.ra.vector(bytes), src_mat.ra.vector(bytes)));
+                    try src_mat.finish(isel);
+                    break :unused;
+                }
                 const int_info: std.lang.Type.Int = int_info: {
                     if (ty_op.ty.ip_index == .bool_type) break :int_info .{ .signedness = .unsigned, .bits = 1 };
                     if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
@@ -1377,7 +1834,18 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
         },
         .block => {
             const unwrapped_block = isel.air.unwrapBlock(air.inst_index);
-            try isel.block(air.inst_index, unwrapped_block.ty, unwrapped_block.body);
+            try isel.block(air.inst_index, unwrapped_block.ty, unwrapped_block.body, pred: {
+                var body_index = air.body_index;
+                while (body_index > 0) {
+                    body_index -= 1;
+                    const body_inst = air.body[body_index];
+                    switch (air.tag(body_inst)) {
+                        else => break :pred body_inst,
+                        .dbg_stmt, .dbg_empty_stmt => {},
+                    }
+                }
+                break :pred null;
+            });
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .loop => {
@@ -1415,7 +1883,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
 
             loop.live_registers = isel.live_registers;
             loop.repeat_list = Loop.empty_list;
-            try isel.body(unwrapped_block.body);
+            try isel.body(unwrapped_block.body, null);
             try isel.merge(&loop.live_registers, .{ .fill_extra = true });
 
             assert(loop.repeat_list != Loop.empty_list);
@@ -2072,7 +2540,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .cond_br => {
-            try isel.selectCondBr(air.inst_index);
+            try isel.selectCondBr(air.inst_index, air.body[0..air.body_index], block_pred);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .switch_br, .loop_switch_br => |air_tag| {
@@ -2093,7 +2561,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_empty_stmt => {
-            try isel.emit(.nop());
+            // The `nop` only gives a debugger an instruction to stop at. Outside
+            // Debug builds emit nothing, as the LLVM backend always does.
+            if (isel.optimize_mode == .debug) try isel.emit(.nop());
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_inline_block => {
@@ -2101,7 +2571,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             const parent_func = isel.debug_func;
             try isel.emitDebug(.{ .leave_inline_func = parent_func });
             isel.debug_func = dbg_block.func;
-            try isel.block(air.inst_index, dbg_block.ty, dbg_block.body);
+            try isel.block(air.inst_index, dbg_block.ty, dbg_block.body, null);
             isel.debug_func = parent_func;
             try isel.emitDebug(.{ .enter_inline_func = dbg_block.func });
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -2167,6 +2637,20 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
         },
         .load => {
             const ty_op = air.data(air.inst_index).ty_op;
+            if (isel.promotion.shared_loads.contains(air.inst_index)) {
+                if (isel.live_values.fetchRemove(air.inst_index)) |dst_vi| dst_vi.value.deref(isel);
+                if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+                break :air_tag;
+            }
+            if (isel.promotedLocalRegister(ty_op.operand)) |pin_ra| {
+                if (isel.live_values.fetchRemove(air.inst_index)) |dst_vi| unused: {
+                    defer dst_vi.value.deref(isel);
+                    const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
+                    try isel.pinnedMove(dst_ra, pin_ra, dst_vi.value.size(isel));
+                }
+                if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+                break :air_tag;
+            }
             const ptr_ty = isel.air.typeOf(ty_op.operand, ip);
             const ptr_info = ptr_ty.ptrInfo(zcu);
 
@@ -2185,8 +2669,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                     try isel.packedMemory(dst_vi.value, ty_op.ty, ptr_mat.ra, ptr_info.packed_offset.bit_offset, false);
                     try ptr_mat.finish(isel);
                 } else if (size <= Value.max_parts and ip.zigTypeTag(ptr_info.child) != .@"union") {
-                    const ptr_vi = try isel.use(ty_op.operand);
-                    const ptr_base: MemoryBase = try .init(isel, ptr_vi);
+                    const ptr_base = try isel.accessBase(air.inst_index, ty_op.operand, size);
                     // Bits above an integer's width are undefined in memory (for example
                     // after an undefined store and a packed field store), so normalize.
                     _ = try dst_vi.value.load(isel, ty_op.ty, ptr_base.ra, .{
@@ -2195,8 +2678,28 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                         .wrap = if (ty_op.ty.isAbiInt(zcu)) ty_op.ty.intInfo(zcu) else null,
                     });
                     try ptr_base.finish(isel);
+                } else if (dst_vi.value.parent(isel) == .unallocated and !ptr_info.flags.is_volatile and
+                    ip.zigTypeTag(ptr_info.child) != .@"union")
+                {
+                    // No use needs the value's memory, only parts in registers: load
+                    // those from the pointer instead of copying the value to a stack
+                    // slot first.
+                    const ptr_base = try isel.accessBase(air.inst_index, ty_op.operand, size);
+                    _ = try dst_vi.value.load(isel, ty_op.ty, ptr_base.ra, .{
+                        .offset = ptr_base.offset,
+                        .split = false,
+                        .wrap = if (ty_op.ty.isAbiInt(zcu)) ty_op.ty.intInfo(zcu) else null,
+                    });
+                    try ptr_base.finish(isel);
                 } else {
                     try dst_vi.value.defAddr(isel, .fromInterned(ptr_info.child), .{}) orelse break :unused;
+
+                    if (!ptr_info.flags.is_volatile and try isel.copyInline(
+                        .{ .value = .{ .vi = dst_vi.value } },
+                        .{ .ptr = try isel.use(ty_op.operand) },
+                        size,
+                        false,
+                    )) break :unused;
 
                     try call.prepareVoidGlobal(isel, "memcpy");
                     const ptr_vi = try isel.use(ty_op.operand);
@@ -2256,9 +2759,24 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                     },
                     .value, .constant, .stack_address => unreachable,
                     .address => |address_vi| {
-                        const ptr_mat = try address_vi.matReg(isel);
-                        try src_vi.store(isel, isel.air.typeOf(un_op, ip), ptr_mat.ra, .{});
-                        try ptr_mat.finish(isel);
+                        const src_ty = isel.air.typeOf(un_op, ip);
+                        const size = src_ty.abiSize(zcu);
+                        // As a store does: a larger value is copied, not
+                        // stored part by part, which would hold every part
+                        // in a register at once.
+                        if (size > Value.max_parts) {
+                            if (try isel.copyInline(.{ .ptr = address_vi }, .{ .value = .{ .vi = src_vi } }, size, false)) {} else {
+                                try call.prepareVoidGlobal(isel, "memcpy");
+                                try isel.movImmediate(.x2, size);
+                                try call.paramAddress(isel, src_vi, .r1);
+                                try call.paramLiveOut(isel, address_vi, .r0);
+                                try call.finishParams(isel);
+                            }
+                        } else {
+                            const ptr_mat = try address_vi.matReg(isel);
+                            try src_vi.store(isel, src_ty, ptr_mat.ra, .{});
+                            try ptr_mat.finish(isel);
+                        }
                     },
                 }
             }
@@ -2336,7 +2854,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .store, .store_safe => |air_tag| {
-            try isel.selectStore(air.data(air.inst_index).bin_op, air_tag == .store_safe);
+            try isel.selectStore(air.inst_index, air.data(air.inst_index).bin_op, air_tag == .store_safe, air.body[0..air.body_index]);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .unreach => if (air.next()) |next_air_tag| continue :air_tag next_air_tag,
@@ -2472,17 +2990,20 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                     const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
                     const src_vi = try isel.use(ty_op.operand);
                     const src_mat = try src_vi.matReg(isel);
-                    try isel.emit(.orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }));
+                    try isel.moveInt32(dst_ra, src_mat.ra);
                     try src_mat.finish(isel);
                 } else if (dst_int_info.bits <= 64 and src_int_info.bits <= 32) {
                     const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
                     const src_vi = try isel.use(ty_op.operand);
                     const src_mat = try src_vi.matReg(isel);
-                    try isel.emit(if (can_be_negative) .sbfm(dst_ra.x(), src_mat.ra.x(), .{
+                    if (can_be_negative) try isel.emit(.sbfm(dst_ra.x(), src_mat.ra.x(), .{
                         .N = .doubleword,
                         .immr = 0,
                         .imms = @intCast(src_int_info.bits - 1),
-                    }) else .orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }));
+                    })) else if (dst_int_info.bits <= 32)
+                        try isel.moveInt32(dst_ra, src_mat.ra)
+                    else
+                        try isel.emit(.orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }));
                     try src_mat.finish(isel);
                 } else if (dst_int_info.bits <= 32 and src_int_info.bits <= 128) {
                     assert(src_int_info.bits > 64);
@@ -2558,7 +3079,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                         var src_part_it = src_vi.field(src_ty, 0, @min(src_vi.size(isel), 8));
                         const src_part_vi = try src_part_it.only(isel);
                         const src_part_mat = try src_part_vi.?.matReg(isel);
-                        try isel.emit(switch (dst_bits) {
+                        if (dst_bits == 32) try isel.moveInt32(dst_ra, src_part_mat.ra) else try isel.emit(switch (dst_bits) {
                             else => unreachable,
                             1...31 => |bits| switch (dst_int_info.signedness) {
                                 .signed => .sbfm(dst_ra.w(), src_part_mat.ra.w(), .{
@@ -2572,7 +3093,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                                     .imms = @intCast(bits - 1),
                                 }),
                             },
-                            32 => .orr(dst_ra.w(), .wzr, .{ .register = src_part_mat.ra.w() }),
                             33...63 => |bits| switch (dst_int_info.signedness) {
                                 .signed => .sbfm(dst_ra.x(), src_part_mat.ra.x(), .{
                                     .N = .doubleword,
@@ -2970,7 +3490,38 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                         }
                     },
                     .@"union" => {
+                        // No use needs the payload's memory, only parts in registers:
+                        // load those from the union's stack slot instead of copying
+                        // the payload to a slot of its own first.
+                        if (field_vi.value.parent(isel) == .unallocated) direct: {
+                            const union_slot: Value.Indirect = switch (agg_vi.parent(isel)) {
+                                .unallocated => slot: {
+                                    const new_slot = agg_vi.allocStackSlot(isel);
+                                    agg_vi.setParent(isel, .{ .stack_slot = new_slot });
+                                    break :slot new_slot;
+                                },
+                                .stack_slot => |stack_slot| stack_slot,
+                                else => break :direct,
+                            };
+                            switch (union_slot.base) {
+                                .sp, .fp => {},
+                                else => break :direct,
+                            }
+                            _ = try field_vi.value.load(isel, field_ty, union_slot.base, .{
+                                .offset = std.math.cast(u64, @as(i65, union_slot.offset) + agg_ty.unionGetLayout(zcu).payloadOffset()) orelse break :direct,
+                                .split = false,
+                            });
+                            break :unused;
+                        }
+
                         try field_vi.value.defAddr(isel, field_ty, .{}) orelse break :unused;
+
+                        if (try isel.copyInline(
+                            .{ .value = .{ .vi = field_vi.value } },
+                            .{ .value = .{ .vi = agg_vi, .offset = agg_ty.unionGetLayout(zcu).payloadOffset() } },
+                            field_vi.value.size(isel),
+                            false,
+                        )) break :unused;
 
                         try call.prepareVoidGlobal(isel, "memcpy");
                         const union_layout = agg_ty.unionGetLayout(zcu);
@@ -3100,10 +3651,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                         break :unused;
                     }
                 };
+                const const_offset = isel.constantElemOffset(bin_op.rhs, elem_size);
                 switch (elem_size) {
                     0 => unreachable,
                     1, 2, 4, 8 => scalar: {
-                        if (elem_vi.value.parts(isel).only() == null) break :scalar;
+                        if (elem_vi.value.parts(isel).only() == null or const_offset != null) break :scalar;
                         const elem_ra = try elem_vi.value.defReg(isel) orelse break :unused;
                         const array_ptr_ra = try isel.allocIntReg();
                         defer if (isel.live_registers.get(array_ptr_ra) == .allocating)
@@ -3170,9 +3722,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 }
                 const ptr_ra = try isel.allocIntReg();
                 defer if (isel.live_registers.get(ptr_ra) == .allocating) isel.freeReg(ptr_ra);
-                if (!try elem_vi.value.load(isel, elem_ty, ptr_ra, .{})) break :unused;
-                const index_vi = try isel.use(bin_op.rhs);
-                try isel.elemPtr(ptr_ra, ptr_ra, .add, elem_size, index_vi);
+                if (!try elem_vi.value.load(isel, elem_ty, ptr_ra, .{ .offset = const_offset orelse 0 })) break :unused;
+                if (const_offset == null) {
+                    const index_vi = try isel.use(bin_op.rhs);
+                    try isel.elemPtr(ptr_ra, ptr_ra, .add, elem_size, index_vi);
+                }
                 const array_vi = try isel.use(bin_op.lhs);
                 isel.freeReg(ptr_ra);
                 try array_vi.address(isel, 0, ptr_ra);
@@ -3188,7 +3742,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 const ptr_info = slice_ty.ptrInfo(zcu);
                 const elem_size = elem_vi.value.size(isel);
                 const elem_is_vector = elem_vi.value.isVector(isel);
-                if (switch (elem_size) {
+                if (isel.constantElemOffset(bin_op.rhs, elem_size)) |offset| {
+                    const slice_vi = try isel.use(bin_op.lhs);
+                    var ptr_part_it = slice_vi.field(slice_ty, 0, 8);
+                    const ptr_part_mat = try (try ptr_part_it.only(isel)).?.matReg(isel);
+                    _ = try elem_vi.value.load(isel, slice_ty.childType(zcu), ptr_part_mat.ra, .{
+                        .offset = offset,
+                        .@"volatile" = ptr_info.flags.is_volatile,
+                    });
+                    try ptr_part_mat.finish(isel);
+                } else if (switch (elem_size) {
                     0 => unreachable,
                     1, 2, 4, 8 => true,
                     16 => elem_is_vector,
@@ -3300,7 +3863,14 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 const ptr_info = ptr_ty.ptrInfo(zcu);
                 const elem_size = elem_vi.value.size(isel);
                 const elem_is_vector = elem_vi.value.isVector(isel);
-                if (switch (elem_size) {
+                if (isel.constantElemOffset(bin_op.rhs, elem_size)) |offset| {
+                    const base: MemoryBase = try .init(isel, try isel.use(bin_op.lhs));
+                    _ = try elem_vi.value.load(isel, ptr_ty.childType(zcu), base.ra, .{
+                        .offset = base.offset + offset,
+                        .@"volatile" = ptr_info.flags.is_volatile,
+                    });
+                    try base.finish(isel);
+                } else if (switch (elem_size) {
                     0 => unreachable,
                     1, 2, 4, 8 => true,
                     16 => elem_is_vector,
@@ -3381,12 +3951,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
         .ptr_elem_ptr => {
             if (isel.live_values.fetchRemove(air.inst_index)) |elem_ptr_vi| unused: {
                 defer elem_ptr_vi.value.deref(isel);
+                const ty_pl = air.data(air.inst_index).ty_pl;
+                const bin_op = isel.air.extraData(Air.Bin, ty_pl.payload).data;
+                if (isel.constantOffsetPointer(air.inst_index)) |offset_ptr| if (offset_ptr[1] == 0) {
+                    try elem_ptr_vi.value.move(isel, bin_op.lhs);
+                    break :unused;
+                };
                 const elem_ptr_ra = try elem_ptr_vi.value.defReg(isel) orelse break :unused;
                 const ptr_result_lock = isel.tryLockReg(elem_ptr_ra);
                 defer ptr_result_lock.unlock(isel);
 
-                const ty_pl = air.data(air.inst_index).ty_pl;
-                const bin_op = isel.air.extraData(Air.Bin, ty_pl.payload).data;
                 const elem_size = ty_pl.ty.childType(zcu).abiSize(zcu);
 
                 const base_vi = try isel.use(bin_op.lhs);
@@ -3430,6 +4004,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
             const bin_op = air.data(air.inst_index).bin_op;
             const dst_ty = isel.air.typeOf(bin_op.lhs, ip);
             const dst_info = dst_ty.ptrInfo(zcu);
+
+            if (dst_info.flags.size == .one and !dst_info.flags.is_volatile) {
+                const src_ty = isel.air.typeOf(bin_op.rhs, ip);
+                if (src_ty.ptrSize(zcu) != .slice and !src_ty.isVolatilePtr(zcu) and try isel.copyInline(
+                    .{ .ptr = try isel.use(bin_op.lhs) },
+                    .{ .ptr = try isel.use(bin_op.rhs) },
+                    ZigType.fromInterned(dst_info.child).abiSize(zcu),
+                    air_tag == .memmove,
+                )) break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+            }
 
             try call.prepareReturn(isel);
             try call.finishReturn(isel);
@@ -3596,6 +4180,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 }
                 const cmp_ra = try isel.allocIntReg();
                 defer isel.freeReg(cmp_ra);
+                try isel.vacateLiveRegisters();
                 const end_label = isel.instructions.items.len;
                 try isel.movImmediate(named_ra.w(), 0);
                 for (0..enum_ty.enumFields(zcu).len) |tag_index| {
@@ -3630,6 +4215,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 const enum_vi = try isel.use(un_op);
                 const cmp_ra = try isel.allocIntReg();
                 defer isel.freeReg(cmp_ra);
+                try isel.vacateLiveRegisters();
                 const end_label = isel.instructions.items.len;
                 if (ptr_part_ra) |ra| try isel.movImmediate(ra.x(), 0);
                 if (len_part_ra) |ra| try isel.movImmediate(ra.x(), 0);
@@ -3756,10 +4342,32 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 const vector_ty = ty_op.ty;
                 const elem_ty = vector_ty.childType(zcu);
                 if (elem_ty.bitSize(zcu) == 0) break :unused;
+                if (isel.simdIntArrangement(vector_ty)) |arrangement| {
+                    const vector_def = try isel.defVector(vector_vi.value) orelse break :unused;
+                    defer vector_def.finish(isel);
+                    const vector_ra = vector_def.ra;
+                    const elem_mat = try (try isel.use(ty_op.operand)).matReg(isel);
+                    try isel.emit(.dup(vector_ra.vector(arrangement), switch (arrangement.elemSize()) {
+                        .byte, .half, .single => elem_mat.ra.w(),
+                        .double => elem_mat.ra.x(),
+                    }));
+                    try elem_mat.finish(isel);
+                    break :unused;
+                }
                 try vector_vi.value.defAddr(isel, vector_ty, .{}) orelse break :unused;
                 const ptr_ra = try isel.allocIntReg();
                 defer if (isel.live_registers.get(ptr_ra) == .allocating) isel.freeReg(ptr_ra);
-                for (0..vector_ty.vectorLen(zcu)) |index| {
+                const elem_size = elem_ty.abiSize(zcu);
+                // (An array splat is an `aggregate_init` by now.)
+                if (isel.vectorLaneBits(elem_ty) == 8 * elem_size) {
+                    // Each part of the element is materialized once and
+                    // stored to every element: a store per element would keep
+                    // a copy of every part live per element.
+                    try (try isel.use(ty_op.operand)).store(isel, elem_ty, ptr_ra, .{
+                        .repeat_count = vector_ty.vectorLen(zcu),
+                        .repeat_stride = elem_size,
+                    });
+                } else for (0..vector_ty.vectorLen(zcu)) |index| {
                     try isel.vectorMemoryOffset(try isel.use(ty_op.operand), elem_ty, ptr_ra, index, false, true);
                 }
                 isel.freeReg(ptr_ra);
@@ -3807,6 +4415,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) Error!void {
                 const init_ty = isel.air.typeOf(extra.init, ip);
                 if (init_ty.abiSize(zcu) == 0) break :unused;
                 try union_vi.value.defAddr(isel, union_ty, .{}) orelse break :unused;
+
+                if (try isel.copyInline(
+                    .{ .value = .{ .vi = union_vi.value, .offset = union_layout.payloadOffset() } },
+                    .{ .value = .{ .vi = try isel.use(extra.init) } },
+                    init_ty.abiSize(zcu),
+                    false,
+                )) break :unused;
 
                 try call.prepareVoidGlobal(isel, "memcpy");
                 const init_vi = try isel.use(extra.init);
@@ -4550,6 +5165,7 @@ fn block(
     air_inst_index: Air.Inst.Index,
     res_ty: ZigType,
     air_body: []const Air.Inst.Index,
+    pred: ?Air.Inst.Index,
 ) !void {
     if (res_ty.toIntern() != .noreturn_type) {
         isel.blocks.putAssumeCapacityNoClobber(air_inst_index, .{
@@ -4557,7 +5173,7 @@ fn block(
             .target_label = @intCast(isel.instructions.items.len),
         });
     }
-    try isel.body(air_body);
+    try isel.body(air_body, pred);
     if (res_ty.toIntern() != .noreturn_type) {
         const block_entry = isel.blocks.pop().?;
         assert(block_entry.key == air_inst_index);
@@ -4596,19 +5212,28 @@ fn selectTry(isel: *Select, inst: Air.Inst.Index) !void {
     );
     const error_set_part_vi = (try error_set_part_it.only(isel)).?;
     const error_set_part_mat = try error_set_part_vi.matReg(isel);
-    // Any evicted continuation value must be restored on the success
-    // path too. The predicate register is only needed before the branch
-    // at runtime, so error-path calls may use it during selection.
+    // The test is the only use of the register, before the branch at
+    // runtime, so the error path may use it too; a value it evicts there is
+    // restored on both paths.
     isel.freeReg(error_set_part_mat.ra);
 
     const cont_label = isel.instructions.items.len;
     const cont_live_registers = isel.live_registers;
-    try isel.body(unwrapped_try.else_body);
-    // Error-path materializations must not become prerequisites of
-    // the test which selects that path.
-    try isel.merge(&cont_live_registers, .{ .fill_extra = true });
+    try isel.body(unwrapped_try.else_body, null);
+    // As at a `cond_br`, values the error path uses stay where it expects
+    // them before the branch.
+    try isel.merge(&cont_live_registers, .{});
 
-    assert(isel.live_registers.get(error_set_part_mat.ra) == .free);
+    // An error path that wants the error set in a register tests that one,
+    // and the materialization above is not used.
+    if (error_set_part_vi.register(isel)) |error_set_ra| if (!error_set_ra.isVector()) {
+        assert(isel.live_registers.get(error_set_ra) == error_set_part_vi);
+        assert(isel.live_registers.get(error_set_part_mat.ra) != .allocating);
+        return isel.emitBranch(.{ .zero = error_set_ra.w() }, cont_label);
+    };
+    // Error-path values left in the register are moved by the error path,
+    // the only one that uses them.
+    try isel.vacateBranchReg(error_set_part_mat.ra);
     isel.reserveReg(error_set_part_mat.ra);
     try isel.emitBranch(.{ .zero = error_set_part_mat.ra.w() }, cont_label);
     try error_set_part_mat.finish(isel);
@@ -4646,15 +5271,15 @@ fn selectTryPtr(isel: *Select, inst: Air.Inst.Index) !void {
 
     const cont_label = isel.instructions.items.len;
     const cont_live_registers = isel.live_registers;
-    try isel.body(unwrapped_try.else_body);
-    // Error-path materializations must not become prerequisites of
-    // the test which selects that path.
-    try isel.merge(&cont_live_registers, .{ .fill_extra = true });
+    try isel.body(unwrapped_try.else_body, null);
+    // As for `try`: error-path values stay in registers, and only the
+    // registers taken by the test are vacated, on the error path.
+    try isel.merge(&cont_live_registers, .{});
 
-    assert(isel.live_registers.get(error_set_ra) == .free);
-    assert(isel.live_registers.get(error_union_ptr_mat.ra) == .free);
+    try isel.vacateBranchReg(error_set_ra);
     const error_set_lock = isel.lockReg(error_set_ra);
     defer error_set_lock.unlock(isel);
+    try isel.vacateBranchReg(error_union_ptr_mat.ra);
     isel.reserveReg(error_union_ptr_mat.ra);
     try isel.emitBranch(.{ .zero = error_set_ra.w() }, cont_label);
     try isel.loadReg(
@@ -5022,6 +5647,26 @@ fn selectAddSub(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
 
         const bin_op = isel.air.instructions.items(.data)[@backingInt(inst)].bin_op;
         const ty = isel.air.typeOf(bin_op.lhs, ip);
+        if (ty.isVector(zcu)) {
+            const arrangement = isel.simdIntArrangement(ty) orelse
+                return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
+            const res_def = try isel.defVector(res_vi) orelse break :unused;
+            defer res_def.finish(isel);
+            const res_ra = res_def.ra;
+            const lhs_mat = try (try isel.use(bin_op.lhs)).matReg(isel);
+            const rhs_mat = try (try isel.use(bin_op.rhs)).matReg(isel);
+            const res_reg = res_ra.vector(arrangement);
+            const lhs_reg = lhs_mat.ra.vector(arrangement);
+            const rhs_reg = rhs_mat.ra.vector(arrangement);
+            try isel.emit(switch (air_tag) {
+                else => unreachable,
+                .add, .add_optimized, .add_wrap => .add(res_reg, lhs_reg, .{ .register = rhs_reg }),
+                .sub, .sub_optimized, .sub_wrap => .sub(res_reg, lhs_reg, .{ .register = rhs_reg }),
+            });
+            try rhs_mat.finish(isel);
+            try lhs_mat.finish(isel);
+            break :unused;
+        }
         if (!ty.isRuntimeFloat()) try res_vi.addOrSubtract(isel, ty, try isel.use(bin_op.lhs), switch (air_tag) {
             else => unreachable,
             .add, .add_safe, .add_optimized, .add_wrap => .add,
@@ -6374,12 +7019,13 @@ fn selectMinMax(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
     }
 }
 
-/// `bit_and`, `bit_or` and `xor` of integers of at most 128 bits, bools and
-/// vectors.
-fn selectBitwise(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !void {
+/// `bit_and`, `bit_or` and `xor`, preceded by `before` in their body, of
+/// integers of at most 128 bits, bools and vectors; a rotate idiom becomes a
+/// rotate (`rotateOperands`).
+fn selectBitwise(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag, before: []const Air.Inst.Index) !void {
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
-    if (isel.live_values.fetchRemove(inst)) |res_vi| {
+    if (isel.live_values.fetchRemove(inst)) |res_vi| unused: {
         defer res_vi.value.deref(isel);
 
         const bin_op = isel.air.instructions.items(.data)[@backingInt(inst)].bin_op;
@@ -6395,8 +7041,68 @@ fn selectBitwise(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !vo
                 return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
             if (int_info.bits > 128) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
 
-            const lhs_vi = try isel.use(bin_op.lhs);
-            const rhs_vi = try isel.use(bin_op.rhs);
+            if (air_tag == .bit_or and (int_info.bits == 32 or int_info.bits == 64)) rotate: {
+                const rotate = isel.rotateOperands(bin_op, int_info.bits, before) orelse break :rotate;
+                const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
+                const src_mat = try (try isel.use(rotate.src)).matReg(isel);
+                const res_reg, const src_reg = switch (int_info.bits) {
+                    else => unreachable,
+                    32 => .{ res_ra.w(), src_mat.ra.w() },
+                    64 => .{ res_ra.x(), src_mat.ra.x() },
+                };
+                switch (rotate.right) {
+                    .immediate => |amount| try isel.emit(.extr(res_reg, src_reg, src_reg, amount)),
+                    .by => |amount_ref| {
+                        const amount_mat = try (try isel.use(amount_ref)).matReg(isel);
+                        try isel.emit(.rorv(res_reg, src_reg, switch (int_info.bits) {
+                            else => unreachable,
+                            32 => amount_mat.ra.w(),
+                            64 => amount_mat.ra.x(),
+                        }));
+                        try amount_mat.finish(isel);
+                    },
+                    .by_negated => |amount_ref| {
+                        const amount_mat = try (try isel.use(amount_ref)).matReg(isel);
+                        const neg_ra = try isel.allocIntReg();
+                        defer isel.freeReg(neg_ra);
+                        try isel.emit(.rorv(res_reg, src_reg, switch (int_info.bits) {
+                            else => unreachable,
+                            32 => neg_ra.w(),
+                            64 => neg_ra.x(),
+                        }));
+                        try isel.emit(.sub(neg_ra.w(), .wzr, .{ .register = amount_mat.ra.w() }));
+                        try amount_mat.finish(isel);
+                    },
+                }
+                try src_mat.finish(isel);
+                break :unused;
+            }
+
+            var lhs_vi = try isel.use(bin_op.lhs);
+            var rhs_vi = try isel.use(bin_op.rhs);
+            if (isel.constantImmediate(rhs_vi) == null) std.mem.swap(Value.Index, &lhs_vi, &rhs_vi);
+            if (res_vi.value.size(isel) <= 8) if (isel.constantImmediate(rhs_vi)) |imm| {
+                const size = res_vi.value.size(isel);
+                const sf: codegen.aarch64.encoding.Register.GeneralSize = if (size <= 4) .word else .doubleword;
+                if (codegen.aarch64.encoding.Instruction.DataProcessingImmediate.Bitmask.encodeImmediate(imm, sf)) |bitmask| {
+                    var res_part_it = res_vi.value.field(ty, 0, size);
+                    const res_ra = try (try res_part_it.only(isel)).?.defReg(isel) orelse break :unused;
+                    var lhs_part_it = lhs_vi.field(ty, 0, size);
+                    const lhs_part_mat = try (try lhs_part_it.only(isel)).?.matReg(isel);
+                    const res_reg, const lhs_reg = switch (sf) {
+                        .word => .{ res_ra.w(), lhs_part_mat.ra.w() },
+                        .doubleword => .{ res_ra.x(), lhs_part_mat.ra.x() },
+                    };
+                    try isel.emit(switch (air_tag) {
+                        else => unreachable,
+                        .bit_and => .@"and"(res_reg, lhs_reg, .{ .immediate = bitmask }),
+                        .bit_or => .orr(res_reg, lhs_reg, .{ .immediate = bitmask }),
+                        .xor => .eor(res_reg, lhs_reg, .{ .immediate = bitmask }),
+                    });
+                    try lhs_part_mat.finish(isel);
+                    break :unused;
+                }
+            };
             var offset = res_vi.value.size(isel);
             while (offset > 0) {
                 const size = @min(offset, 8);
@@ -6435,7 +7141,8 @@ fn selectBitwise(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !vo
     }
 }
 
-/// Shifts of integers of at most 128 bits.
+/// Shifts of integers of at most 128 bits, and of SIMD integer vectors by a
+/// scalar (`Legalize.Feature.keep_simd_int_vectors`).
 fn selectShift(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !void {
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
@@ -6444,6 +7151,73 @@ fn selectShift(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !void
 
         const bin_op = isel.air.instructions.items(.data)[@backingInt(inst)].bin_op;
         const ty = isel.air.typeOf(bin_op.lhs, ip);
+        if (ty.isVector(zcu)) {
+            const arrangement = isel.simdIntArrangement(ty) orelse
+                return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
+            if (isel.air.typeOf(bin_op.rhs, ip).isVector(zcu))
+                return isel.fail("bad {t} {f} by a vector", .{ air_tag, isel.fmtType(ty) });
+            const signedness = ty.childType(zcu).intInfo(zcu).signedness;
+            const res_def = try isel.defVector(res_vi.value) orelse break :unused;
+            defer res_def.finish(isel);
+            const res_reg = res_def.ra.vector(arrangement);
+            const lhs_mat = try (try isel.use(bin_op.lhs)).matReg(isel);
+            const lhs_reg = lhs_mat.ra.vector(arrangement);
+            const rhs_vi = try isel.use(bin_op.rhs);
+            if (isel.constantImmediate(rhs_vi)) |amount| {
+                // The amount is less than the element size by its type.
+                try isel.emit(switch (air_tag) {
+                    else => unreachable,
+                    .shl, .shl_exact => .shl(res_reg, lhs_reg, @intCast(amount)),
+                    .shr, .shr_exact => if (amount == 0) .shl(res_reg, lhs_reg, 0) else switch (signedness) {
+                        .signed => .sshr(res_reg, lhs_reg, @intCast(amount)),
+                        .unsigned => .ushr(res_reg, lhs_reg, @intCast(amount)),
+                    },
+                });
+            } else {
+                // A register shift by a negative amount shifts right.
+                const amount_mat = try rhs_vi.matReg(isel);
+                const amount_ra = try isel.allocVecReg();
+                defer isel.freeReg(amount_ra);
+                const amount_reg = amount_ra.vector(arrangement);
+                try isel.emit(switch (signedness) {
+                    .signed => .sshl(res_reg, lhs_reg, amount_reg),
+                    .unsigned => .ushl(res_reg, lhs_reg, amount_reg),
+                });
+                switch (air_tag) {
+                    else => unreachable,
+                    .shl, .shl_exact => {},
+                    .shr, .shr_exact => try isel.emit(.neg(amount_reg, amount_reg)),
+                }
+                // Only the low byte of each lane counts: clear the bits
+                // above the amount's type.
+                const mask_ra = try isel.allocIntReg();
+                defer isel.freeReg(mask_ra);
+                const elem_bits = ty.childType(zcu).intInfo(zcu).bits;
+                const amount_bits: u6 = std.math.log2_int(u16, elem_bits);
+                switch (elem_bits) {
+                    else => unreachable,
+                    8, 16, 32 => {
+                        try isel.emit(.dup(amount_reg, mask_ra.w()));
+                        try isel.emit(.@"and"(mask_ra.w(), amount_mat.ra.w(), .{ .immediate = .{
+                            .N = .word,
+                            .immr = 0,
+                            .imms = amount_bits - 1,
+                        } }));
+                    },
+                    64 => {
+                        try isel.emit(.dup(amount_reg, mask_ra.x()));
+                        try isel.emit(.@"and"(mask_ra.x(), amount_mat.ra.x(), .{ .immediate = .{
+                            .N = .doubleword,
+                            .immr = 0,
+                            .imms = amount_bits - 1,
+                        } }));
+                    },
+                }
+                try amount_mat.finish(isel);
+            }
+            try lhs_mat.finish(isel);
+            break :unused;
+        }
         if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
         const int_info = ty.intInfo(zcu);
         switch (int_info.bits) {
@@ -6486,6 +7260,39 @@ fn selectShift(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !void
 
                 const lhs_vi = try isel.use(bin_op.lhs);
                 const rhs_vi = try isel.use(bin_op.rhs);
+                if (isel.constantImmediate(rhs_vi)) |amount| if (amount < bits) {
+                    const shift: u6 = @intCast(amount);
+                    const lhs_mat = try lhs_vi.matReg(isel);
+                    try isel.emit(switch (bits) {
+                        else => unreachable,
+                        1...32 => switch (air_tag) {
+                            else => unreachable,
+                            .shr, .shr_exact => switch (int_info.signedness) {
+                                .signed => .sbfm(res_ra.w(), lhs_mat.ra.w(), .{ .N = .word, .immr = shift, .imms = 31 }),
+                                .unsigned => .ubfm(res_ra.w(), lhs_mat.ra.w(), .{ .N = .word, .immr = shift, .imms = 31 }),
+                            },
+                            .shl, .shl_exact => .ubfm(res_ra.w(), lhs_mat.ra.w(), .{
+                                .N = .word,
+                                .immr = @as(u5, -%@as(u5, @intCast(shift))),
+                                .imms = 31 - shift,
+                            }),
+                        },
+                        33...64 => switch (air_tag) {
+                            else => unreachable,
+                            .shr, .shr_exact => switch (int_info.signedness) {
+                                .signed => .sbfm(res_ra.x(), lhs_mat.ra.x(), .{ .N = .doubleword, .immr = shift, .imms = 63 }),
+                                .unsigned => .ubfm(res_ra.x(), lhs_mat.ra.x(), .{ .N = .doubleword, .immr = shift, .imms = 63 }),
+                            },
+                            .shl, .shl_exact => .ubfm(res_ra.x(), lhs_mat.ra.x(), .{
+                                .N = .doubleword,
+                                .immr = -%shift,
+                                .imms = 63 - shift,
+                            }),
+                        },
+                    });
+                    try lhs_mat.finish(isel);
+                    break :unused;
+                };
                 const lhs_mat = try lhs_vi.matReg(isel);
                 const rhs_mat = try rhs_vi.matReg(isel);
                 try isel.emit(switch (air_tag) {
@@ -7319,17 +8126,20 @@ fn selectIntCastSafe(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag)
             const src_active_bits = src_int_info.bits - @intFromBool(src_int_info.signedness == .signed);
             if ((dst_int_info.signedness != .unsigned or src_int_info.signedness != .signed) and dst_active_bits >= src_active_bits) {
                 const src_mat = try src_vi.matReg(isel);
-                try isel.emit(if (can_be_negative and dst_active_bits > 32 and src_active_bits <= 32)
-                    .sbfm(dst_ra.x(), src_mat.ra.x(), .{
-                        .N = .doubleword,
-                        .immr = 0,
-                        .imms = @intCast(src_int_info.bits - 1),
-                    })
-                else switch (src_int_info.bits) {
-                    else => unreachable,
-                    1...32 => .orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }),
-                    33...64 => .orr(dst_ra.x(), .xzr, .{ .register = src_mat.ra.x() }),
-                });
+                if (dst_int_info.bits <= 32 and src_int_info.bits <= 32)
+                    try isel.moveInt32(dst_ra, src_mat.ra)
+                else
+                    try isel.emit(if (can_be_negative and src_int_info.bits <= 32)
+                        .sbfm(dst_ra.x(), src_mat.ra.x(), .{
+                            .N = .doubleword,
+                            .immr = 0,
+                            .imms = @intCast(src_int_info.bits - 1),
+                        })
+                    else switch (src_int_info.bits) {
+                        else => unreachable,
+                        1...32 => .orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }),
+                        33...64 => .orr(dst_ra.x(), .xzr, .{ .register = src_mat.ra.x() }),
+                    });
                 try src_mat.finish(isel);
             } else {
                 const skip_label = isel.instructions.items.len;
@@ -7365,11 +8175,14 @@ fn selectIntCastSafe(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag)
                     try src_mat.finish(isel);
                 } else {
                     const src_mat = try src_vi.matReg(isel);
-                    try isel.emit(switch (@min(dst_int_info.bits, src_int_info.bits)) {
-                        else => unreachable,
-                        1...32 => .orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }),
-                        33...64 => .orr(dst_ra.x(), .xzr, .{ .register = src_mat.ra.x() }),
-                    });
+                    if (dst_int_info.bits <= 32)
+                        try isel.moveInt32(dst_ra, src_mat.ra)
+                    else
+                        try isel.emit(switch (@min(dst_int_info.bits, src_int_info.bits)) {
+                            else => unreachable,
+                            1...32 => .orr(dst_ra.w(), .wzr, .{ .register = src_mat.ra.w() }),
+                            33...64 => .orr(dst_ra.x(), .xzr, .{ .register = src_mat.ra.x() }),
+                        });
                     const active_bits = @min(dst_active_bits, src_active_bits);
                     // With no value bits in common (`i1` on either side),
                     // only zero converts, and the mask below would be all ones.
@@ -7661,6 +8474,14 @@ fn selectMemset(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
                     else => null,
                 };
                 const stride_ra = if (fill_mat == null) try isel.allocIntReg() else .zr;
+                // Any other size is copied each iteration from the fill
+                // value's memory, through registers taken for the whole loop.
+                // Storing the fill's parts from registers would keep them live
+                // across the back edge, where a scratch register of one
+                // part's store can clobber another part that was stored
+                // before it.
+                const src_ra = if (fill_mat == null) try isel.allocIntReg() else .zr;
+                const copy_ra = if (fill_mat == null) try isel.allocVecReg() else .zr;
                 const len_mat: Value.Materialize = len_mat: switch (dst_info.flags.size) {
                     .one => .{ .vi = undefined, .ra = try isel.allocIntReg() },
                     .many => unreachable,
@@ -7698,7 +8519,7 @@ fn selectMemset(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
                     });
                 } else {
                     try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .register = stride_ra.x() }));
-                    try fill_vi.store(isel, dst_ty.indexableElem(zcu), ptr_ra, .{});
+                    try isel.memsetCopyElem(dst_ty.indexableElem(zcu), size, ptr_ra, src_ra, copy_ra);
                 }
                 isel.instructions.items[skip_label] = .cbnz(
                     count_ra.x(),
@@ -7708,6 +8529,9 @@ fn selectMemset(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
                 if (fill_mat == null) {
                     try isel.movImmediate(stride_ra.x(), size);
                     isel.freeReg(stride_ra);
+                    isel.freeReg(copy_ra);
+                    isel.freeReg(src_ra);
+                    try fill_vi.address(isel, 0, src_ra);
                 }
                 switch (dst_info.flags.size) {
                     .one => {
@@ -7773,6 +8597,49 @@ fn selectMemset(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
     try call.finishParams(isel);
 }
 
+/// One iteration of a `memset` fill loop: copies the `size` bytes of an
+/// element from `src_ra` to `ptr_ra` through `copy_ra`. Emitted backwards.
+fn memsetCopyElem(
+    isel: *Select,
+    elem_ty: ZigType,
+    size: u64,
+    ptr_ra: Register.Alias,
+    src_ra: Register.Alias,
+    copy_ra: Register.Alias,
+) !void {
+    const zcu = isel.pt.zcu;
+    // Unaligned accesses are wider where the target allows them.
+    const width: u64 = if (isel.target.cpu.has(.aarch64, .strict_align))
+        @min(16, elem_ty.abiAlignment(zcu).toByteUnits().?)
+    else
+        16;
+    const whole = size / width * width;
+    // The tail, smaller than `width`, from the largest power of two down.
+    var tail_buf: [4]struct { offset: u64, size: u64 } = undefined;
+    var tail_len: usize = 0;
+    var offset = whole;
+    var chunk = width / 2;
+    while (chunk > 0) : (chunk /= 2) if (size - offset >= chunk) {
+        tail_buf[tail_len] = .{ .offset = offset, .size = chunk };
+        tail_len += 1;
+        offset += chunk;
+    };
+    assert(offset == size);
+    var tail_index = tail_len;
+    while (tail_index > 0) {
+        tail_index -= 1;
+        const tail = tail_buf[tail_index];
+        try isel.storeReg(copy_ra, tail.size, ptr_ra, tail.offset);
+        try isel.loadReg(copy_ra, tail.size, .unsigned, src_ra, tail.offset);
+    }
+    offset = whole;
+    while (offset > 0) {
+        offset -= width;
+        try isel.storeReg(copy_ra, width, ptr_ra, offset);
+        try isel.loadReg(copy_ra, width, .unsigned, src_ra, offset);
+    }
+}
+
 /// `aggregate_init` of structs, tuples, arrays and vectors.
 fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
     const zcu = isel.pt.zcu;
@@ -7797,11 +8664,34 @@ fn selectAggregateInit(isel: *Select, inst: Air.Inst.Index) !void {
                 isel.freeReg(ptr_ra);
                 try agg_vi.value.address(isel, 0, ptr_ra);
             },
-            .array_type => |array_type| {
+            .array_type => |array_type| array_init: {
                 const elems: []const Air.Inst.Ref =
                     @ptrCast(isel.air.extra.items[ty_pl.payload..][0..@intCast(array_type.len)]);
                 var elem_offset: u64 = 0;
-                const elem_size = ZigType.fromInterned(array_type.child).abiSize(zcu);
+                const elem_ty: ZigType = .fromInterned(array_type.child);
+                const elem_size = elem_ty.abiSize(zcu);
+                // A splat (`expand_array_splat`): each part of the element is
+                // materialized once and stored to every element. Moving it
+                // into each element would keep a copy of every part live per
+                // element, which runs out of registers.
+                if (elems.len > 1 and elem_size > 0 and std.mem.allEqual(Air.Inst.Ref, elems, elems[0])) {
+                    try agg_vi.value.defAddr(isel, agg_ty, .{}) orelse break :array_init;
+                    const ptr_ra = try isel.allocIntReg();
+                    defer if (isel.live_registers.get(ptr_ra) == .allocating) isel.freeReg(ptr_ra);
+                    switch (array_type.sentinel) {
+                        .none => {},
+                        else => |sentinel| try (try isel.use(.fromIntern(sentinel))).store(isel, elem_ty, ptr_ra, .{
+                            .offset = elems.len * elem_size,
+                        }),
+                    }
+                    try (try isel.use(elems[0])).store(isel, elem_ty, ptr_ra, .{
+                        .repeat_count = elems.len,
+                        .repeat_stride = elem_size,
+                    });
+                    isel.freeReg(ptr_ra);
+                    try agg_vi.value.address(isel, 0, ptr_ra);
+                    break :array_init;
+                }
                 for (elems) |elem| {
                     var agg_part_it = agg_vi.value.field(agg_ty, elem_offset, elem_size);
                     const agg_part_vi = try agg_part_it.only(isel);
@@ -8197,10 +9087,17 @@ fn selectVaArg(isel: *Select, inst: Air.Inst.Index) !void {
     try va_list_ptr_mat.finish(isel);
 }
 
-/// `cond_br`: a branch on the materialized condition.
-fn selectCondBr(isel: *Select, inst: Air.Inst.Index) !void {
+/// `cond_br`, preceded by `before` in its body; `block_pred` is as for `body`.
+fn selectCondBr(
+    isel: *Select,
+    inst: Air.Inst.Index,
+    before: []const Air.Inst.Index,
+    block_pred: ?Air.Inst.Index,
+) !void {
     const cond_br = isel.air.unwrapCondBr(inst);
-    try isel.body(cond_br.then_body);
+    try isel.body(cond_br.then_body, null);
+    if (cond_br.condition.toIndex()) |cond_inst| if (isel.canFuseCondition(cond_inst, before, block_pred))
+        return isel.condBrFused(cond_inst, cond_br.else_body);
     // Take the condition's register at the start of the then body:
     // a live value it displaces is reloaded on the taken path here,
     // and on the fallthrough path by the merge below. Displacing it
@@ -8209,20 +9106,105 @@ fn selectCondBr(isel: *Select, inst: Air.Inst.Index) !void {
     const cond_mat = try cond_vi.matReg(isel);
     const else_label = isel.instructions.items.len;
     const else_live_registers = isel.live_registers;
-    try isel.body(cond_br.else_body);
+    try isel.body(cond_br.else_body, null);
     try isel.merge(&else_live_registers, .{});
     try isel.emitBranch(.{ .bit0_set = cond_mat.ra.x() }, else_label);
     try cond_mat.finish(isel);
 }
 
-/// `store` and `store_safe`.
+/// Whether the condition `cond_inst` of a `cond_br` preceded by `before` (in
+/// the body of a block that `block_pred` precedes, if any) can set the flags
+/// at the branch instead of materializing a bool to test: a comparison that
+/// only feeds this branch, in the same body or just before the block, so that
+/// no loop boundary is crossed.
+fn canFuseCondition(
+    isel: *Select,
+    cond_inst: Air.Inst.Index,
+    before: []const Air.Inst.Index,
+    block_pred: ?Air.Inst.Index,
+) bool {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (isel.live_values.contains(cond_inst)) return false;
+    const tags = isel.air.instructions.items(.tag);
+    switch (tags[@backingInt(cond_inst)]) {
+        else => return false,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => {
+            const cmp_ty = isel.air.typeOf(isel.air.instructions.items(.data)[@backingInt(cond_inst)].bin_op.lhs, ip);
+            if (!isel.cmpCanBranch(cmp_ty)) return false;
+            if (ip.indexToKey(cmp_ty.toIntern()) == .opt_type and !cmp_ty.optionalReprIsPayload(zcu)) return false;
+        },
+        .is_null, .is_non_null, .is_err, .is_non_err => {},
+    }
+    var index = before.len;
+    while (index > 0) {
+        index -= 1;
+        if (before[index] == cond_inst) return true;
+        switch (tags[@backingInt(before[index])]) {
+            else => return false,
+            .dbg_stmt, .dbg_empty_stmt => {},
+        }
+    }
+    return block_pred == cond_inst;
+}
+
+/// The rest of a `cond_br` whose condition `cond_inst` sets the flags at the
+/// branch (`canFuseCondition`); the then body is selected. The comparison's
+/// operands are taken after the merge with the else body's registers, so a
+/// live value they displace is reloaded between the comparison and the
+/// branch, with loads and moves that keep the flags. A later use of the
+/// condition in the else body selects the comparison again.
+fn condBrFused(isel: *Select, cond_inst: Air.Inst.Index, else_body: []const Air.Inst.Index) !void {
+    const ip = &isel.pt.zcu.intern_pool;
+    const cond_tag = isel.air.instructions.items(.tag)[@backingInt(cond_inst)];
+    const cond_data = isel.air.instructions.items(.data)[@backingInt(cond_inst)];
+    // A test against zero branches with cbz/cbnz on the register, which
+    // must then be taken before the else body, as for a bool condition.
+    if (try isel.zeroTestOperand(cond_inst)) |zero_test| {
+        const operand_vi, const operand_ty, const offset, const size, const branch_if_zero = zero_test;
+        var operand_part_it = operand_vi.field(operand_ty, offset, size);
+        const operand_mat = try (try operand_part_it.only(isel)).?.matReg(isel);
+        const operand_reg = if (size <= 4) operand_mat.ra.w() else operand_mat.ra.x();
+        const then_label = isel.instructions.items.len;
+        const else_live_registers = isel.live_registers;
+        try isel.body(else_body, null);
+        try isel.merge(&else_live_registers, .{});
+        try isel.emitBranch(if (branch_if_zero) .{ .zero = operand_reg } else .{ .nonzero = operand_reg }, then_label);
+        return operand_mat.finish(isel);
+    }
+    const then_label = isel.instructions.items.len;
+    const else_live_registers = isel.live_registers;
+    try isel.body(else_body, null);
+    try isel.merge(&else_live_registers, .{});
+    switch (cond_tag) {
+        else => unreachable,
+        .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq => try isel.cmpUse(
+            .{ .branch = then_label },
+            isel.air.typeOf(cond_data.bin_op.lhs, ip),
+            try isel.use(cond_data.bin_op.lhs),
+            cond_tag.toCmpOp().?,
+            try isel.use(cond_data.bin_op.rhs),
+        ),
+        .is_null, .is_non_null => try isel.isNullUse(.{ .branch = then_label }, cond_tag, cond_data.un_op),
+        .is_err, .is_non_err => try isel.isErrUse(.{ .branch = then_label }, cond_tag, cond_data.un_op),
+    }
+}
+
+/// `store` and `store_safe`, preceded by `before` in their body.
 fn selectStore(
     isel: *Select,
+    inst: Air.Inst.Index,
     bin_op: @FieldType(Air.Inst.Data, "bin_op"),
     safety: bool,
+    before: []const Air.Inst.Index,
 ) !void {
     const zcu = isel.pt.zcu;
     const ip = &zcu.intern_pool;
+    // Every load of a stored-once local shares the stored value. Nothing
+    // else reads its memory: `analyze` does not count `dbg_var_ptr` as a use,
+    // since no variable locations are emitted (see `body`).
+    if (bin_op.lhs.toIndex()) |ptr_inst| if (isel.promotion.stored_once.get(ptr_inst)) |local| if (local.valid) return;
+    if (isel.promotedLocalRegister(bin_op.lhs)) |pin_ra| return isel.storeToPromotedLocal(pin_ra, bin_op, before);
     const ptr_ty = isel.air.typeOf(bin_op.lhs, ip);
     const ptr_info = ptr_ty.ptrInfo(zcu);
     const src_ty = isel.air.typeOf(bin_op.rhs, ip);
@@ -8242,6 +9224,13 @@ fn selectStore(
             return;
         }
     };
+    if (ptr_info.flags.vector_index == .none and ptr_info.packed_offset.host_size == 0 and
+        !ptr_info.flags.is_volatile)
+    {
+        if (try isel.storeAsMemmove(ptr_info, bin_op, before)) return;
+        if (try isel.storeByDefiningInPlace(ptr_ty, bin_op, before)) return;
+    }
+
     const src_vi = try isel.use(bin_op.rhs);
     const size = src_vi.size(isel);
     if (ptr_info.flags.vector_index != .none) {
@@ -8257,7 +9246,7 @@ fn selectStore(
     if (ZigType.fromInterned(ptr_info.child).zigTypeTag(zcu) != .@"union") switch (size) {
         0 => unreachable,
         1...Value.max_parts => {
-            const ptr_base: MemoryBase = try .init(isel, try isel.use(bin_op.lhs));
+            const ptr_base = try isel.accessBase(inst, bin_op.lhs, size);
             try src_vi.store(isel, src_ty, ptr_base.ra, .{
                 .offset = ptr_base.offset,
                 .@"volatile" = ptr_info.flags.is_volatile,
@@ -8266,12 +9255,163 @@ fn selectStore(
         },
         else => {},
     };
+    if (!ptr_info.flags.is_volatile and try isel.copyInline(
+        .{ .ptr = try isel.use(bin_op.lhs) },
+        .{ .value = .{ .vi = src_vi } },
+        size,
+        false,
+    )) return;
     try call.prepareVoidGlobal(isel, "memcpy");
     const ptr_vi = try isel.use(bin_op.lhs);
     try isel.movImmediate(.x2, size);
     try call.paramAddress(isel, src_vi, .r1);
     try call.paramLiveOut(isel, ptr_vi, .r0);
     try call.finishParams(isel);
+}
+
+/// A store to the local promoted to `pin_ra`, preceded by `before`.
+fn storeToPromotedLocal(
+    isel: *Select,
+    pin_ra: Register.Alias,
+    bin_op: @FieldType(Air.Inst.Data, "bin_op"),
+    before: []const Air.Inst.Index,
+) !void {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    // Only a value defined in the register for this store may
+    // occupy it here; see `pinnedStoreSourceAdjacent`.
+    if (isel.live_registers.get(pin_ra) != .free)
+        return isel.promotionBug("promoted local register {t} is live at a store", .{pin_ra});
+    if (bin_op.rhs.toInterned()) |rhs_val| if (ip.isUndef(rhs_val)) {
+        // Keep the register a valid value of the type.
+        return isel.emit(if (pin_ra.isVector())
+            .movi(pin_ra.@"8b"(), 0, .{ .lsl = 0 })
+        else
+            .orr(pin_ra.x(), .xzr, .{ .register = .xzr }));
+    };
+    const src_vi = try isel.use(bin_op.rhs);
+    // A value that is not live yet would be defined straight into
+    // the local's register, which then no longer holds the local
+    // in between: only allowed when nothing is in between.
+    if (src_vi.isMaterializedAt(isel) or (src_vi.parent(isel) == .unallocated and
+        isel.pinnedStoreSourceAdjacent(before, bin_op.rhs)))
+    {
+        return src_vi.liveOutToPromotedLocal(isel, pin_ra);
+    }
+    const src_mat = try src_vi.matReg(isel);
+    try isel.pinnedMove(pin_ra, src_mat.ra, isel.air.typeOf(bin_op.rhs, ip).abiSize(zcu));
+    try src_mat.finish(isel);
+}
+
+/// Whether `inst` is in `before`, followed only by instructions with one of
+/// the `allowed` tags.
+fn followedOnlyBy(
+    isel: *Select,
+    before: []const Air.Inst.Index,
+    inst: Air.Inst.Index,
+    comptime allowed: []const Air.Inst.Tag,
+) bool {
+    const tags = isel.air.instructions.items(.tag);
+    var index = before.len;
+    while (index > 0) {
+        index -= 1;
+        if (before[index] == inst) return true;
+        if (std.mem.indexOfScalar(Air.Inst.Tag, allowed, tags[@backingInt(before[index])]) == null) return false;
+    }
+    return false;
+}
+
+/// `dst.* = src.*` where the stored value is only this load, of a value too
+/// big for registers (or a union): copies memory to memory instead of through
+/// the loaded value's stack slot. The operands may overlap, so this is a
+/// memmove. Returns false, having emitted nothing, for any other store.
+fn storeAsMemmove(
+    isel: *Select,
+    ptr_info: InternPool.Key.PtrType,
+    bin_op: @FieldType(Air.Inst.Data, "bin_op"),
+    before: []const Air.Inst.Index,
+) !bool {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const load_inst = bin_op.rhs.toIndex() orelse return false;
+    if (isel.air.instructions.items(.tag)[@backingInt(load_inst)] != .load) return false;
+    // Later uses were already selected; earlier ones are excluded below.
+    if (isel.live_values.contains(load_inst)) return false;
+    const load_ptr = isel.air.instructions.items(.data)[@backingInt(load_inst)].ty_op.operand;
+    const load_ptr_info = isel.air.typeOf(load_ptr, ip).ptrInfo(zcu);
+    if (load_ptr_info.flags.vector_index != .none or load_ptr_info.packed_offset.host_size > 0 or
+        load_ptr_info.flags.is_volatile) return false;
+    const ty: ZigType = .fromInterned(ptr_info.child);
+    const size = ty.abiSize(zcu);
+    if (size <= Value.max_parts and ty.zigTypeTag(zcu) != .@"union") return false;
+    // Only instructions that neither access memory nor use the loaded
+    // value may separate the load from this store.
+    if (!isel.followedOnlyBy(before, load_inst, &.{
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .struct_field_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+    })) return false;
+    return isel.copyInline(.{ .ptr = try isel.use(bin_op.lhs) }, .{ .ptr = try isel.use(load_ptr) }, size, true);
+}
+
+/// A store into a local of a large value whose last use is this store and
+/// which is defined just before it, part by part from other values: defines
+/// it in the local instead of in a temporary that is then copied (and read
+/// back with wider loads than the part stores that just wrote it). Returns
+/// false, having emitted nothing, for any other store.
+fn storeByDefiningInPlace(
+    isel: *Select,
+    ptr_ty: ZigType,
+    bin_op: @FieldType(Air.Inst.Data, "bin_op"),
+    before: []const Air.Inst.Index,
+) !bool {
+    const zcu = isel.pt.zcu;
+    const src_inst = bin_op.rhs.toIndex() orelse return false;
+    // Later uses were already selected.
+    if (isel.live_values.contains(src_inst)) return false;
+    const ty = ptr_ty.childType(zcu);
+    if (ty.abiSize(zcu) <= Value.max_parts) return false;
+    if (ptr_ty.ptrAlignment(zcu).compare(.lt, ty.abiAlignment(zcu))) return false;
+    switch (isel.air.instructions.items(.tag)[@backingInt(src_inst)]) {
+        // These read only operand values, never memory through a pointer.
+        .optional_payload,
+        .unwrap_errunion_payload,
+        .agg_field_val,
+        .wrap_optional,
+        .wrap_errunion_payload,
+        .aggregate_init,
+        => {},
+        // Defined by the `br`s that end its body, after the rest of the
+        // body has run; only the instructions after the block are scanned.
+        .block => {},
+        else => return false,
+    }
+    // Nothing between the definition and the store may access memory, so
+    // the local is not read or written before the store.
+    if (!isel.followedOnlyBy(before, src_inst, &.{
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .dbg_var_ptr,
+        .dbg_var_val,
+        .alloc,
+        .struct_field_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+    })) return false;
+    const stack_address = switch ((try isel.use(bin_op.lhs)).parent(isel)) {
+        .stack_address => |stack_address| stack_address,
+        else => return false,
+    };
+    const src_vi = try isel.use(bin_op.rhs);
+    if (src_vi.parent(isel) != .unallocated) return false;
+    src_vi.setParent(isel, .{ .stack_slot = stack_address });
+    return true;
 }
 
 pub fn emitDebug(isel: *Select, info: @FieldType(codegen.aarch64.Mir.Debug, "info")) !void {
@@ -8286,6 +9426,13 @@ pub fn emitDebug(isel: *Select, info: @FieldType(codegen.aarch64.Mir.Debug, "inf
 pub fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
+}
+
+/// Moves an integer of at most 32 bits. Its register's bits above 32 are not
+/// part of it, and every use that needs them extends it, so a move onto its
+/// own register is dropped.
+fn moveInt32(isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias) !void {
+    if (dst_ra != src_ra) try isel.emit(.orr(dst_ra.w(), .wzr, .{ .register = src_ra.w() }));
 }
 
 pub fn emitPanic(isel: *Select, panic_id: Zcu.SimplePanicId) !void {
@@ -8847,6 +9994,21 @@ pub fn fail(isel: *Select, comptime format: []const u8, args: anytype) codegen.E
     return isel.pt.zcu.codegenFail(isel.nav_index, format, args);
 }
 
+/// An invariant that the promotion analysis (`promoteLocals`,
+/// `Promotion.pinned_values`) should guarantee does not hold. With promotion,
+/// `generate` selects the function again without it, so the program still
+/// compiles; compilers with runtime safety stop here instead, since this is a
+/// bug in that analysis. Without promotion, this is an ordinary codegen
+/// failure.
+pub fn promotionBug(isel: *Select, comptime format: []const u8, args: anytype) Error {
+    @branchHint(.cold);
+    if (!isel.promotion.enabled) return isel.fail(format, args);
+    if (std.debug.runtime_safety) std.debug.panic("aarch64 promotion invariant violated in {f}: " ++ format, .{
+        isel.pt.zcu.intern_pool.getNav(isel.nav_index).fqn.fmt(&isel.pt.zcu.intern_pool),
+    } ++ args);
+    return error.RetryWithoutPromotion;
+}
+
 /// dst = src
 pub fn movImmediate(isel: *Select, dst_reg: Register, src_imm: u64) !void {
     const sf = dst_reg.format.general;
@@ -8931,6 +10093,20 @@ fn elemPtr(
 ) !void {
     const result_lock = isel.tryLockReg(elem_ptr_ra);
     defer result_lock.unlock(isel);
+    if (isel.constantImmediate(index_vi)) |index| {
+        // A comptime-known index is a constant byte offset.
+        const offset = elem_size *% index;
+        return switch (base_ra) {
+            else => isel.addSubImmediate(op, elem_ptr_ra.x(), base_ra.x(), offset, .{
+                .scratch = if (elem_ptr_ra != base_ra) elem_ptr_ra.x() else null,
+            }),
+            // Register 31 of an add immediate is sp, not zr.
+            .zr => isel.movImmediate(elem_ptr_ra.x(), switch (op) {
+                .add => offset,
+                .sub => -%offset,
+            }),
+        };
+    }
     const index_mat = try index_vi.matReg(isel);
     switch (@popCount(elem_size)) {
         0 => unreachable,
@@ -9538,6 +10714,7 @@ fn bitCastContiguous(isel: *Select, dst_vi: Value.Index, dst_ty: ZigType, src_vi
     // The unsigned intermediate created by Legalize can have ABI padding.
     // Copy only logical bytes, then canonicalize integer output registers.
     const size = @divExact(dst_ty.bitSize(zcu), 8);
+    if (try isel.copyInline(.{ .value = .{ .vi = dst_vi } }, .{ .value = .{ .vi = src_vi } }, size, false)) return;
     try call.prepareVoidGlobal(isel, "memcpy");
     try isel.movImmediate(.x2, size);
     try call.paramAddress(isel, src_vi, .r1);
@@ -9899,6 +11076,30 @@ fn vectorBitwise(
         else => unreachable, // Sema only permits bitwise operations on integers and bools.
     }
     if (ty.bitSize(isel.pt.zcu) == 0) return;
+    // A vector of 8 or 16 bytes lives in one vector register.
+    switch (ty.abiSize(isel.pt.zcu)) {
+        else => {},
+        8, 16 => |size| {
+            const arrangement: Register.Arrangement = if (size == 8) .@"8b" else .@"16b";
+            const dst_def = try isel.defVector(dst_vi) orelse return;
+            defer dst_def.finish(isel);
+            const dst_ra = dst_def.ra;
+            const lhs_mat = try (try isel.use(lhs_ref)).matReg(isel);
+            const rhs_mat = try (try isel.use(rhs_ref)).matReg(isel);
+            const dst_reg = dst_ra.vector(arrangement);
+            const lhs_reg = lhs_mat.ra.vector(arrangement);
+            const rhs_reg = rhs_mat.ra.vector(arrangement);
+            try isel.emit(switch (air_tag) {
+                .bit_and => .@"and"(dst_reg, lhs_reg, .{ .register = rhs_reg }),
+                .bit_or => .orr(dst_reg, lhs_reg, .{ .register = rhs_reg }),
+                .xor => .eor(dst_reg, lhs_reg, .{ .register = rhs_reg }),
+                else => unreachable,
+            });
+            try rhs_mat.finish(isel);
+            try lhs_mat.finish(isel);
+            return;
+        },
+    }
     _ = try dst_vi.defAddr(isel, ty, .{});
     var scratch: [6]Register.Alias = undefined;
     var allocated: usize = 0;
@@ -9941,6 +11142,52 @@ fn vectorBitwise(
     try rhs_vi.address(isel, 0, rhs);
     isel.freeReg(lhs);
     try lhs_vi.address(isel, 0, lhs);
+}
+
+/// The register that defines a vector of 8 or 16 bytes, which lives in one
+/// vector register.
+const VectorDef = struct {
+    ra: Register.Alias,
+    /// `ra` is a temporary that the parts of the vector are defined from.
+    temporary: bool,
+
+    /// Call after emitting the instructions that compute `ra`.
+    fn finish(def: VectorDef, isel: *Select) void {
+        if (def.temporary) isel.freeReg(def.ra);
+    }
+};
+
+/// Defines `vi`, a vector of 8 or 16 bytes, from the register returned, which
+/// the caller computes the vector into, or returns null when it is unused.
+/// When uses have split the vector into parts, such as the lanes of an array
+/// it is cast to, the parts are extracted from a temporary register.
+fn defVector(isel: *Select, vi: Value.Index) !?VectorDef {
+    if (vi.parts(isel).only() != null) return .{ .ra = try vi.defReg(isel) orelse return null, .temporary = false };
+    const ra = try isel.allocVecReg();
+    try vi.defLiveIn(isel, ra, comptime &.initFill(.free));
+    return .{ .ra = ra, .temporary = true };
+}
+
+/// The arrangement of a SIMD integer vector (`Legalize.Feature.keep_simd_int_vectors`),
+/// which lives in one vector register, or null for any other vector type.
+fn simdIntArrangement(isel: *Select, ty: ZigType) ?Register.Arrangement {
+    const zcu = isel.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isInt(zcu)) return null;
+    const len = ty.vectorLen(zcu);
+    const elem_size: codegen.aarch64.encoding.Instruction.DataProcessingVector.Size = switch (elem_ty.intInfo(zcu).bits) {
+        else => return null,
+        8 => .byte,
+        16 => .half,
+        32 => .single,
+        64 => .double,
+    };
+    if (len < 2) return null;
+    return switch (len * elem_ty.intInfo(zcu).bits) {
+        else => null,
+        64 => .wrap(.{ .size = .double, .elem_size = elem_size }),
+        128 => .wrap(.{ .size = .quad, .elem_size = elem_size }),
+    };
 }
 
 /// Picks the first alternative of a comma-separated inline asm constraint that
@@ -10633,6 +11880,7 @@ fn tailCall(isel: *Select, inst: Air.Inst.Index) !void {
     // Variadic calls are excluded above, so their stack argument spans match.
     assert(param_it.stackSize() == isel.incoming_stack_size);
     try isel.tail_branches.append(zcu.gpa, @intCast(isel.instructions.items.len));
+    isel.branch_placeholder = @intCast(isel.instructions.items.len);
     try isel.emit(.b(0));
     try call.prepareReturn(isel);
     try call.finishReturn(isel);
@@ -11012,7 +12260,8 @@ fn callArguments(isel: *Select, call_info: CallInfo, tail: bool) !u24 {
     return param_it.stackSize();
 }
 
-/// `switch_br` and `loop_switch_br`: a compare chain.
+/// `switch_br` and `loop_switch_br`: a branch table when the cases are
+/// dense enough, else a compare chain.
 fn switchBr(isel: *Select, inst: Air.Inst.Index, is_loop: bool) !void {
     const zcu = isel.pt.zcu;
     const switch_br = isel.air.unwrapSwitch(inst);
@@ -11038,7 +12287,8 @@ fn switchBr(isel: *Select, inst: Air.Inst.Index, is_loop: bool) !void {
     const loop = if (is_loop) try isel.beginLoopSwitch(inst) else null;
     if (cond_int_info.bits > 64)
         try isel.switchWide(inst, loop, cond_int_info)
-    else
+    else if (cond_int_info.bits == 1 or cond_ty.isPtrAtRuntime(zcu) or
+        !try isel.switchTable(inst, loop, cond_int_info))
         try isel.switchChain(inst, loop, cond_int_info);
     if (loop) |target_loop| try isel.finishLoopSwitch(inst, target_loop);
 }
@@ -11099,7 +12349,7 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
     if (switch_br.else_body_len > 0) {
         var cases_it = switch_br.iterateCases();
         while (cases_it.next()) |_| {}
-        try isel.body(cases_it.elseBody());
+        try isel.body(cases_it.elseBody(), null);
         final_case = false;
     }
     const zero_reg: Register = switch (cond_int_info.bits) {
@@ -11111,15 +12361,11 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
     var cond_reg: Register = undefined;
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
-        const next_label = isel.instructions.items.len;
-        const next_live_registers = isel.live_registers;
-        try isel.body(case.body);
-        if (final_case) {
-            final_case = false;
-            continue;
-        }
-        try isel.merge(&next_live_registers, .{});
-        if (cond_mat == null) {
+        // Take the condition's register at the start of the next arm, as for
+        // a `cond_br`: a live value it displaces is reloaded there, and by the
+        // merge below in this arm. Displacing it after the merge would reload
+        // it in this arm only.
+        if (!final_case and cond_mat == null) {
             const cond_ra = if (loop != null) try isel.allocIntReg() else cond_ra: {
                 const cond_vi = try isel.use(cond_ref);
                 cond_mat = try cond_vi.matReg(isel);
@@ -11131,6 +12377,14 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
                 33...64 => cond_ra.x(),
             };
         }
+        const next_label = isel.instructions.items.len;
+        const next_live_registers = isel.live_registers;
+        try isel.body(case.body, null);
+        if (final_case) {
+            final_case = false;
+            continue;
+        }
+        try isel.merge(&next_live_registers, .{});
         if (case.ranges.len == 0 and case.items.len == 1 and Constant.fromInterned(
             case.items[0].toInterned().?,
         ).getUnsignedInt(zcu) == 0) {
@@ -11185,14 +12439,15 @@ fn switchWide(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, int_info: std.l
     if (switch_br.else_body_len > 0) {
         var cases_it = switch_br.iterateCases();
         while (cases_it.next()) |_| {}
-        try isel.body(cases_it.elseBody());
+        try isel.body(cases_it.elseBody(), null);
         final_case = false;
     }
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
+        if (!final_case) try isel.vacateLiveRegisters();
         const next_label = isel.instructions.items.len;
         const next_live_registers = isel.live_registers;
-        try isel.body(case.body);
+        try isel.body(case.body, null);
         if (final_case) {
             final_case = false;
             continue;
@@ -11226,6 +12481,161 @@ fn switchWide(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, int_info: std.l
             try isel.cmp(match_ra, compare_ty, cond_vi, .gte, try isel.use(range[0]));
         }
     }
+}
+
+/// Lowers a dense `switch_br` or `loop_switch_br` on an integer of at most 64
+/// bits through a table of branches indexed by `cond - min`:
+///
+///     sub  idx, cond, #min
+///     cmp  idx, #(max - min)
+///     b.hi default
+///     adr  addr, table
+///     add  addr, addr, idx, lsl #2
+///     br   addr
+///   table:
+///     b    case_for_min
+///     ...
+///
+/// The table holds code, not data, and is addressed relative to the `adr`, so
+/// it needs no relocations. Returns false, having emitted nothing, unless
+/// there are at least `min_clusters` runs of consecutive values with the same
+/// prong, the table has at most `max_len` entries, and either a quarter of
+/// them are distinct items or ranges (the x86_64 backend's density rule) or
+/// 40% of them belong to a prong (LLVM's density rule when optimizing for
+/// size; a byte switch with a few wide ranges qualifies only by this one).
+fn switchTable(
+    isel: *Select,
+    inst: Air.Inst.Index,
+    loop: ?*Loop,
+    int_info: std.lang.Type.Int,
+) !bool {
+    const min_clusters = 4;
+    const max_len = 1024;
+    const zcu = isel.pt.zcu;
+    const gpa = zcu.gpa;
+    const switch_br = isel.air.unwrapSwitch(inst);
+
+    var prong_items: usize = 0;
+    var min: i128 = std.math.maxInt(i128);
+    var max: i128 = std.math.minInt(i128);
+    {
+        var cases_it = switch_br.iterateCases();
+        while (cases_it.next()) |case| {
+            prong_items += case.items.len + case.ranges.len;
+            for (case.items) |item| {
+                const value = try isel.caseInt(.fromInterned(item.toInterned().?));
+                min = @min(min, value);
+                max = @max(max, value);
+            }
+            for (case.ranges) |range| {
+                min = @min(min, try isel.caseInt(.fromInterned(range[0].toInterned().?)));
+                max = @max(max, try isel.caseInt(.fromInterned(range[1].toInterned().?)));
+            }
+        }
+    }
+    if (prong_items < min_clusters or max - min >= max_len) return false;
+    const table_len: usize = @intCast(max - min + 1);
+
+    const no_case = std.math.maxInt(u32);
+    const targets = try gpa.alloc(u32, table_len);
+    defer gpa.free(targets);
+    @memset(targets, no_case);
+    {
+        var cases_it = switch_br.iterateCases();
+        while (cases_it.next()) |case| {
+            for (case.items) |item|
+                targets[@intCast(try isel.caseInt(.fromInterned(item.toInterned().?)) - min)] = case.idx;
+            for (case.ranges) |range| @memset(targets[@intCast(
+                try isel.caseInt(.fromInterned(range[0].toInterned().?)) - min,
+            )..@intCast(
+                try isel.caseInt(.fromInterned(range[1].toInterned().?)) - min + 1,
+            )], case.idx);
+        }
+    }
+    var clusters: usize = 0;
+    var covered: usize = 0;
+    for (targets, 0..) |target, index| {
+        if (target == no_case) continue;
+        covered += 1;
+        if (index == 0 or targets[index - 1] != target) clusters += 1;
+    }
+    if (clusters < min_clusters) return false;
+    if (table_len > prong_items * 4 and table_len * 2 > covered * 5) return false;
+
+    const case_labels = try gpa.alloc(u32, switch_br.cases_len);
+    defer gpa.free(case_labels);
+    var cases_it = switch_br.iterateCases();
+    // Without an else prong, the first prong also takes the values that
+    // cannot occur, as in the compare chain.
+    const default_case = if (switch_br.else_body_len > 0) default_case: {
+        while (cases_it.next()) |_| {}
+        try isel.body(cases_it.elseBody(), null);
+        cases_it = switch_br.iterateCases();
+        break :default_case null;
+    } else default_case: {
+        const case = cases_it.next().?;
+        try isel.body(case.body, null);
+        break :default_case case.idx;
+    };
+    // Take the registers of the dispatch at the start of this prong: a live
+    // value they displace is reloaded there, and by the merges below in the
+    // others. A reload after the `br` would never run.
+    const cond_reg: Register, const cond_mat: ?Value.Materialize = if (loop != null) cond: {
+        const cond_ra = try isel.allocIntReg();
+        break :cond .{ switch (int_info.bits) {
+            else => unreachable,
+            1...32 => cond_ra.w(),
+            33...64 => cond_ra.x(),
+        }, null };
+    } else cond: {
+        const cond_mat = try (try isel.use(switch_br.operand)).matReg(isel);
+        break :cond .{ switch (int_info.bits) {
+            else => unreachable,
+            1...32 => cond_mat.ra.w(),
+            33...64 => cond_mat.ra.x(),
+        }, cond_mat };
+    };
+    const addr_ra = try isel.allocIntReg();
+    defer isel.freeReg(addr_ra);
+    const idx_ra = try isel.allocIntReg();
+    defer isel.freeReg(idx_ra);
+    const default_label: u32 = @intCast(isel.instructions.items.len);
+    if (default_case) |case_index| case_labels[case_index] = default_label;
+    // As in the compare chain, each prong keeps the register assignments of
+    // the prongs selected before it, so the registers at the dispatch agree
+    // with every prong's entry.
+    while (cases_it.next()) |case| {
+        const prev_live_registers = isel.live_registers;
+        try isel.body(case.body, null);
+        try isel.merge(&prev_live_registers, .{});
+        case_labels[case.idx] = @intCast(isel.instructions.items.len);
+    }
+
+    try isel.instructions.ensureUnusedCapacity(gpa, table_len);
+    var table_index = table_len;
+    while (table_index > 0) {
+        table_index -= 1;
+        const target = targets[table_index];
+        const target_label = if (target == no_case) default_label else case_labels[target];
+        try isel.emit(.b(std.math.cast(i28, (isel.instructions.items.len + 1 - target_label) << 2) orelse
+            return isel.fail("switch table branch too large", .{})));
+    }
+    const table_label = isel.instructions.items.len;
+
+    const idx_reg = rangeCheckReg(cond_reg, switch (cond_reg.format.general) {
+        .word => idx_ra.w(),
+        .doubleword => idx_ra.x(),
+    }, min);
+    try isel.emit(.br(addr_ra.x()));
+    try isel.emit(.add(addr_ra.x(), addr_ra.x(), switch (idx_reg.format.general) {
+        .word => .{ .extended_register = .{ .register = idx_reg, .extend = .{ .uxtw = 2 } } },
+        .doubleword => .{ .shifted_register = .{ .register = idx_reg, .shift = .{ .lsl = 2 } } },
+    }));
+    try isel.emit(.adr(addr_ra.x(), @intCast((isel.instructions.items.len + 1 - table_label) << 2)));
+    try isel.emitBranch(.{ .flags = .hi }, default_label);
+    try isel.rangeCheck(cond_reg, idx_reg, min, max, null);
+    if (cond_mat) |mat| try mat.finish(isel) else try isel.loadLoopSwitchCondition(inst, cond_reg);
+    return true;
 }
 
 /// An inclusive range of case values, in the condition's signedness.
@@ -11462,6 +12872,10 @@ const CondUse = union(enum) {
     /// Like `reg`, also storing the label of the instruction that sets the
     /// register, which a branch can skip to.
     reg_labeled: struct { ra: Register.Alias, label: *usize },
+    /// Branch to this label when the condition holds. Instructions are
+    /// emitted backwards, so everything emitted after the branch is placed
+    /// before it and executes on both paths.
+    branch: usize,
 
     fn emit(cond_use: CondUse, isel: *Select, cond: codegen.aarch64.encoding.ConditionCode) !void {
         switch (cond_use) {
@@ -11470,6 +12884,7 @@ const CondUse = union(enum) {
                 try isel.emit(.csinc(reg.ra.w(), .wzr, .wzr, cond.invert()));
                 reg.label.* = isel.instructions.items.len;
             },
+            .branch => |label| try isel.emitBranch(.{ .flags = cond }, label),
         }
     }
 };
@@ -11509,15 +12924,67 @@ const BranchCondition = union(enum) {
     }
 };
 
-/// Emits a branch to `label` taken when `condition` holds. When `label` is
-/// out of range, the inverse branch skips a `b label`.
+/// Emits a branch to `label` taken when `condition` holds. When the only
+/// instruction since `label` is a `b`, it becomes the inverse branch to that
+/// `b`'s target instead. When `label` is out of range, the inverse branch
+/// skips a `b label`.
 fn emitBranch(isel: *Select, condition: BranchCondition, label: usize) !void {
+    if (isel.soleBranchOffset(label)) |offset| if (condition.invert().encode(offset)) |branch| {
+        isel.instructions.items[label] = branch;
+        return;
+    };
     const offset = std.math.cast(i28, (isel.instructions.items.len + 1 - label) << 2) orelse
         return isel.fail("conditional branch exceeds unconditional branch range", .{});
     if (condition.encode(offset)) |branch| return isel.emit(branch);
     // Instructions are emitted backwards: the inverse branch skips the `b`.
     try isel.emit(.b(offset));
     try isel.emit(condition.invert().encode(8).?);
+}
+
+/// For a condition that tests one register-sized part against zero (an
+/// integer or pointer `==`/`!=` against a comptime zero, or a null check),
+/// returns the tested value and its type, the part's offset and size, and whether the
+/// condition holds when the part is zero.
+fn zeroTestOperand(isel: *Select, cond_inst: Air.Inst.Index) !?struct { Value.Index, ZigType, u64, u64, bool } {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const air_tag = isel.air.instructions.items(.tag)[@backingInt(cond_inst)];
+    const air_data = isel.air.instructions.items(.data)[@backingInt(cond_inst)];
+    switch (air_tag) {
+        else => return null,
+        .cmp_eq, .cmp_neq => {
+            const bin_op = air_data.bin_op;
+            const ty = isel.air.typeOf(bin_op.lhs, ip);
+            if (ty.isRuntimeFloat()) return null;
+            const size = ty.abiSize(zcu);
+            if (size == 0 or size > 8) return null;
+            if (!(ty.toIntern() == .bool_type or ty.isAbiInt(zcu) or ty.isPtrAtRuntime(zcu))) return null;
+            const operand, const constant = if (bin_op.rhs.toInterned()) |rhs|
+                .{ bin_op.lhs, rhs }
+            else if (bin_op.lhs.toInterned()) |lhs|
+                .{ bin_op.rhs, lhs }
+            else
+                return null;
+            if (operand.toInterned() != null) return null;
+            const constant_val: Constant = .fromInterned(constant);
+            if (constant_val.isUndef(zcu)) return null;
+            if ((constant_val.getUnsignedInt(zcu) orelse return null) != 0) return null;
+            return .{ try isel.use(operand), ty, 0, size, air_tag == .cmp_eq };
+        },
+        .is_null, .is_non_null => {
+            const opt_ty = isel.air.typeOf(air_data.un_op, ip);
+            const payload_ty = opt_ty.optionalChild(zcu);
+            const payload_size = payload_ty.abiSize(zcu);
+            const offset: u64, const size: u64 = if (!opt_ty.optionalReprIsPayload(zcu))
+                .{ payload_size, 1 }
+            else if (payload_ty.isSlice(zcu))
+                .{ 0, 8 }
+            else
+                .{ 0, payload_size };
+            if (size == 0 or size > 8) return null;
+            return .{ try isel.use(air_data.un_op), opt_ty, offset, size, air_tag == .is_null };
+        },
+    }
 }
 
 /// `is_null` or `is_non_null` of an optional value, consumed by `res`.
@@ -11578,6 +13045,159 @@ fn isErrUse(isel: *Select, res: CondUse, air_tag: Air.Inst.Tag, un_op: Air.Inst.
     try error_set_part_mat.finish(isel);
 }
 
+const RotateOperands = struct {
+    src: Air.Inst.Ref,
+    right: union(enum) {
+        immediate: u6,
+        /// The `shr` amount.
+        by: Air.Inst.Ref,
+        /// The `shl` amount, negated.
+        by_negated: Air.Inst.Ref,
+    },
+};
+
+/// `x << a | x >> b` (either order) with `a + b` equal to the width, as
+/// `std.math.rotl`/`rotr` write a rotate, where nothing else uses the shifts:
+/// a rotate right of `x` by `b`. `x` may also be two loads of the same pointer
+/// among the instructions just before the `or` (`before`), as `v = v << 13 |
+/// v >> 51` reads a local twice.
+///
+/// AIR has no rotate instruction, so this shape is all that is left of one by
+/// the time it reaches a backend; the match only accepts exact rotates and
+/// anything it does not recognize is selected as written.
+fn rotateOperands(
+    isel: *Select,
+    bin_op: @FieldType(Air.Inst.Data, "bin_op"),
+    bits: u16,
+    before: []const Air.Inst.Index,
+) ?RotateOperands {
+    const tags = isel.air.instructions.items(.tag);
+    const data = isel.air.instructions.items(.data);
+    const shl_inst, const shr_inst = for ([2][2]Air.Inst.Ref{
+        .{ bin_op.lhs, bin_op.rhs },
+        .{ bin_op.rhs, bin_op.lhs },
+    }) |operands| {
+        const shl_inst = operands[0].toIndex() orelse continue;
+        const shr_inst = operands[1].toIndex() orelse continue;
+        if (tags[@backingInt(shl_inst)] == .shl and tags[@backingInt(shr_inst)] == .shr) break .{ shl_inst, shr_inst };
+    } else return null;
+    // Later uses were already selected; an earlier one just keeps that shift.
+    if (isel.live_values.contains(shl_inst) or isel.live_values.contains(shr_inst)) return null;
+    const shl = data[@backingInt(shl_inst)].bin_op;
+    const shr = data[@backingInt(shr_inst)].bin_op;
+    if (shl.lhs != shr.lhs and !isel.isSameLoad(shl.lhs, shr.lhs, before)) return null;
+    if (isel.constantShiftAmount(shl.rhs)) |shl_amount| {
+        const shr_amount = isel.constantShiftAmount(shr.rhs) orelse return null;
+        if (shl_amount == 0 or shl_amount >= bits or shl_amount + shr_amount != bits) return null;
+        return .{ .src = shl.lhs, .right = .{ .immediate = @intCast(shr_amount) } };
+    }
+    if (isel.isNegatedShiftAmount(shl.rhs, shr.rhs)) return .{ .src = shl.lhs, .right = .{ .by = shr.rhs } };
+    if (isel.isNegatedShiftAmount(shr.rhs, shl.rhs)) return .{ .src = shl.lhs, .right = .{ .by_negated = shl.rhs } };
+    return null;
+}
+
+/// Whether `a` and `b` are loads through the same pointer that both appear in the
+/// last 8 instructions of `before`, with only shifts, `not`, wrapping add and
+/// subtract (the other halves of a rotate) and debug statements between them,
+/// none of which writes memory, so they load the same value.
+fn isSameLoad(isel: *Select, a: Air.Inst.Ref, b: Air.Inst.Ref, before: []const Air.Inst.Index) bool {
+    const tags = isel.air.instructions.items(.tag);
+    const data = isel.air.instructions.items(.data);
+    const a_inst = a.toIndex() orelse return false;
+    const b_inst = b.toIndex() orelse return false;
+    if (tags[@backingInt(a_inst)] != .load or tags[@backingInt(b_inst)] != .load) return false;
+    const ptr = data[@backingInt(a_inst)].ty_op.operand;
+    if (data[@backingInt(b_inst)].ty_op.operand != ptr) return false;
+    if (isel.air.typeOf(ptr, &isel.pt.zcu.intern_pool).isVolatilePtr(isel.pt.zcu)) return false;
+    var found: u2 = 0;
+    var index = before.len;
+    while (index > 0 and before.len - index < 8) {
+        index -= 1;
+        const inst = before[index];
+        if (inst == a_inst or inst == b_inst) {
+            found += 1;
+            if (found == 2) return true;
+            continue;
+        }
+        switch (tags[@backingInt(inst)]) {
+            .shl, .shr, .not, .add_wrap, .sub_wrap, .dbg_stmt => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn constantShiftAmount(isel: *Select, ref: Air.Inst.Ref) ?u64 {
+    const ip = &isel.pt.zcu.intern_pool;
+    return switch (ip.indexToKey(ref.toInterned() orelse return null)) {
+        else => null,
+        .int => |int| switch (int.storage) {
+            .u64 => |amount| amount,
+            .i64 => |amount| std.math.cast(u64, amount),
+            .big_int => |big_int| big_int.toInt(u64) catch null,
+        },
+    };
+}
+
+/// Whether the shift amount `neg` is `1 +% ~amount` or `0 -% amount`, the amount
+/// in the opposite direction that completes a rotate by `amount`.
+fn isNegatedShiftAmount(isel: *Select, neg: Air.Inst.Ref, amount: Air.Inst.Ref) bool {
+    const tags = isel.air.instructions.items(.tag);
+    const data = isel.air.instructions.items(.data);
+    const neg_inst = neg.toIndex() orelse return false;
+    switch (tags[@backingInt(neg_inst)]) {
+        else => return false,
+        .add_wrap => {
+            const neg_op = data[@backingInt(neg_inst)].bin_op;
+            for ([2][2]Air.Inst.Ref{
+                .{ neg_op.lhs, neg_op.rhs },
+                .{ neg_op.rhs, neg_op.lhs },
+            }) |operands| {
+                if (isel.constantShiftAmount(operands[1]) != 1) continue;
+                const not_inst = operands[0].toIndex() orelse continue;
+                if (tags[@backingInt(not_inst)] == .not and data[@backingInt(not_inst)].ty_op.operand == amount) return true;
+            }
+            return false;
+        },
+        .sub_wrap => {
+            const neg_op = data[@backingInt(neg_inst)].bin_op;
+            return isel.constantShiftAmount(neg_op.lhs) == 0 and neg_op.rhs == amount;
+        },
+    }
+}
+
+/// The register contents of a comptime-known scalar operand of at most 8
+/// bytes, as `Value.Materialize` would produce them: the integer sign- or
+/// zero-extended to 32 bits for sizes up to 4 bytes, else to 64 bits.
+/// Null when the value is not such a constant.
+pub fn constantImmediate(isel: *Select, vi: Value.Index) ?u64 {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const constant = switch (vi.parent(isel)) {
+        .constant => |constant| constant,
+        else => return null,
+    };
+    if (vi.register(isel) != null or vi.isVector(isel) or vi.get(isel).flags.is_padding) return null;
+    const size = vi.size(isel);
+    if (size > 8) return null;
+    const value: i65 = value: switch (ip.indexToKey(constant.toIntern())) {
+        else => return null,
+        .undef => return null,
+        .simple_value => |simple_value| switch (simple_value) {
+            .true => 1,
+            .false => 0,
+            else => return null,
+        },
+        .int => |int| switch (int.storage) {
+            .u64 => |imm| imm,
+            .i64 => |imm| imm,
+            .big_int => |big_int| big_int.toInt(i65) catch return null,
+        },
+        .enum_tag => |enum_tag| continue :value ip.indexToKey(enum_tag.int),
+    };
+    return if (size <= 4) @as(u32, @truncate(@as(u65, @bitCast(value)))) else @as(u64, @truncate(@as(u65, @bitCast(value))));
+}
+
 pub const AddSubtractImmediate = struct {
     op: codegen.aarch64.encoding.Instruction.AddSubtractOp,
     imm: u12,
@@ -11625,6 +13245,38 @@ pub const AddSubtractImmediate = struct {
     }
 };
 
+fn isFloatZeroConstant(isel: *Select, vi: Value.Index) bool {
+    const constant = switch (vi.parent(isel)) {
+        .constant => |constant| constant,
+        else => return false,
+    };
+    if (vi.register(isel) != null) return false;
+    return switch (isel.pt.zcu.intern_pool.indexToKey(constant.toIntern())) {
+        else => false,
+        .float => |float| switch (float.storage) {
+            inline else => |value| value == 0,
+        },
+    };
+}
+
+/// If the only instruction emitted since `label` is an unconditional
+/// branch with a final offset, returns that offset. A conditional branch to
+/// `label` can then replace it in place with the inverted condition.
+fn soleBranchOffset(isel: *Select, label: usize) ?i28 {
+    if (isel.instructions.items.len != label + 1) return null;
+    if (isel.branch_placeholder) |placeholder| if (placeholder == label) return null;
+    switch (isel.instructions.items[label].decode()) {
+        else => return null,
+        .branch_exception_generating_system => |branch| switch (branch.decode()) {
+            else => return null,
+            .unconditional_branch_immediate => |unconditional| switch (unconditional.decode()) {
+                .b => |b| return @as(i28, b.imm26) << 2,
+                .bl => return null,
+            },
+        },
+    }
+}
+
 fn cmp(
     isel: *Select,
     res_ra: Register.Alias,
@@ -11636,16 +13288,37 @@ fn cmp(
     return isel.cmpUse(.{ .reg = res_ra }, ty, lhs_vi, op, rhs_vi);
 }
 
+/// Whether `cmpUse` can branch on a comparison of `ty` directly: the
+/// soft-float comparisons prepare a call before consuming the flags.
+fn cmpCanBranch(isel: *Select, ty: ZigType) bool {
+    const zcu = isel.pt.zcu;
+    if (ty.isRuntimeFloat()) return switch (ty.floatBits(isel.target)) {
+        else => false,
+        16, 32, 64 => true,
+    };
+    if (ty.toIntern() == .bool_type or ty.isPtrAtRuntime(zcu)) return true;
+    return ty.isAbiInt(zcu) and ty.intInfo(zcu).bits <= Value.max_parts * 64;
+}
+
 fn cmpUse(
     isel: *Select,
     res: CondUse,
     ty: ZigType,
     orig_lhs_vi: Value.Index,
-    op: std.math.CompareOperator,
+    orig_op: std.math.CompareOperator,
     orig_rhs_vi: Value.Index,
 ) !void {
     var lhs_vi = orig_lhs_vi;
+    var op = orig_op;
     var rhs_vi = orig_rhs_vi;
+    // Put a constant operand on the right, where it can be an immediate.
+    if (lhs_vi.size(isel) <= 8 and
+        (isel.constantImmediate(lhs_vi) != null or isel.isFloatZeroConstant(lhs_vi)) and
+        isel.constantImmediate(rhs_vi) == null and !isel.isFloatZeroConstant(rhs_vi))
+    {
+        std.mem.swap(Value.Index, &lhs_vi, &rhs_vi);
+        op = op.reverse();
+    }
     if (!ty.isRuntimeFloat()) {
         const int_info: std.lang.Type.Int = if (ty.toIntern() == .bool_type)
             .{ .signedness = .unsigned, .bits = 1 }
@@ -11727,6 +13400,23 @@ fn cmpUse(
             },
             .neq => .ne,
         });
+
+        if (int_info.bits <= 64) if (isel.constantImmediate(rhs_vi)) |imm| {
+            const sf: codegen.aarch64.encoding.Register.GeneralSize = if (lhs_vi.size(isel) <= 4) .word else .doubleword;
+            if (AddSubtractImmediate.encode(.sub, imm, sf)) |enc| {
+                var lhs_part_it = lhs_vi.field(ty, 0, lhs_vi.size(isel));
+                const lhs_part_mat = try (try lhs_part_it.only(isel)).?.matReg(isel);
+                try enc.emit(isel, true, switch (sf) {
+                    .word => .wzr,
+                    .doubleword => .xzr,
+                }, switch (sf) {
+                    .word => lhs_part_mat.ra.w(),
+                    .doubleword => lhs_part_mat.ra.x(),
+                });
+                try lhs_part_mat.finish(isel);
+                return;
+            }
+        };
 
         var part_offset = if (int_info.bits > 64)
             @divCeil(@as(u64, int_info.bits), 64) * 8
@@ -11820,6 +13510,17 @@ fn cmpUse(
                 .neq => .ne,
             });
 
+            if (!need_fcvt and isel.isFloatZeroConstant(rhs_vi)) {
+                const lhs_mat = try lhs_vi.matReg(isel);
+                try isel.emit(switch (bits) {
+                    else => unreachable,
+                    16 => .fcmp(lhs_mat.ra.h(), .zero),
+                    32 => .fcmp(lhs_mat.ra.s(), .zero),
+                    64 => .fcmp(lhs_mat.ra.d(), .zero),
+                });
+                try lhs_mat.finish(isel);
+                return;
+            }
             const lhs_mat = try lhs_vi.matReg(isel);
             const rhs_mat = try rhs_vi.matReg(isel);
             const lhs_ra = if (need_fcvt) try isel.allocVecReg() else lhs_mat.ra;
@@ -11851,6 +13552,7 @@ fn cmpUse(
             const res_lock: RegLock = switch (res) {
                 .reg => |ra| isel.tryLockReg(ra),
                 .reg_labeled => |reg| isel.tryLockReg(reg.ra),
+                .branch => .empty,
             };
             try call.returnFill(isel, .r0);
             try res.emit(isel, cond: switch (op) {
@@ -12181,6 +13883,245 @@ pub fn storeReg(
     defer isel.freeReg(ptr_ra);
     try isel.storeReg(ra, size, ptr_ra, 0);
     try isel.addSubImmediate(.add, ptr_ra.x(), base_ra.x(), @truncate(@as(u65, @bitCast(offset))), .{ .scratch = ptr_ra.x() });
+}
+
+/// Fixed-size copies of at most this many bytes are inlined instead of calling memcpy.
+const inline_copy_max_size = 256;
+/// Overlapping copies hold every byte in a q register, at most this many bytes.
+const inline_move_max_size = 128;
+
+const CopyOperand = union(enum) {
+    /// A pointer value.
+    ptr: Value.Index,
+    /// The memory of a value, from a byte offset.
+    value: struct { vi: Value.Index, offset: u64 = 0 },
+};
+
+/// A part of an inline copy: 32 bytes in a pair of q registers, or 1 to 16
+/// bytes in one register.
+const CopyChunk = struct {
+    offset: u8,
+    size: u8,
+
+    fn regs(chunk: CopyChunk) usize {
+        return if (chunk.size == 32) 2 else 1;
+    }
+};
+
+/// The chunks of an inline copy of `size` bytes, in execution order, as LLVM
+/// copies small fixed sizes: 32-byte q-register pairs, then 16 bytes, then an
+/// overlapping tail; below 16 bytes, the largest power of two from either end.
+fn copyChunks(size: u64, buf: *[inline_copy_max_size / 32 + 2]CopyChunk) []const CopyChunk {
+    var len: usize = 0;
+    if (size >= 16) {
+        var offset: u64 = 0;
+        while (size - offset >= 32) : (offset += 32) {
+            buf[len] = .{ .offset = @intCast(offset), .size = 32 };
+            len += 1;
+        }
+        if (size - offset >= 16) {
+            buf[len] = .{ .offset = @intCast(offset), .size = 16 };
+            len += 1;
+            offset += 16;
+        }
+        if (offset < size) {
+            buf[len] = .{ .offset = @intCast(size - 16), .size = 16 };
+            len += 1;
+        }
+    } else {
+        const width = std.math.floorPowerOfTwo(u64, size);
+        buf[0] = .{ .offset = 0, .size = @intCast(width) };
+        len = 1;
+        if (width < size) {
+            buf[1] = .{ .offset = @intCast(size - width), .size = @intCast(width) };
+            len = 2;
+        }
+    }
+    return buf[0..len];
+}
+
+/// How an inline copy addresses one operand: memory of a value in a stack
+/// slot directly from `sp` or `fp`; a pointer in its register; any other
+/// memory of a value through its address in a scratch register.
+const CopyBase = struct {
+    ra: Register.Alias,
+    offset: i65,
+    kind: enum { direct, ptr, address },
+    vi: Value.Index,
+    vi_offset: u64,
+
+    fn direct(isel: *Select, vi: Value.Index, vi_offset: u64, chunks: []const CopyChunk) ?CopyBase {
+        var parent_vi = vi;
+        var offset: i65 = parent_vi.get(isel).offset_from_parent + vi_offset;
+        parent: switch (parent_vi.parent(isel)) {
+            .unallocated => {
+                const stack_slot = parent_vi.allocStackSlot(isel);
+                parent_vi.setParent(isel, .{ .stack_slot = stack_slot });
+                continue :parent .{ .stack_slot = stack_slot };
+            },
+            .stack_slot => |stack_slot| {
+                switch (stack_slot.base) {
+                    .sp, .fp => {},
+                    else => return null,
+                }
+                offset += stack_slot.offset;
+                if (!fits(offset, chunks)) return null;
+                return .{ .ra = stack_slot.base, .offset = offset, .kind = .direct, .vi = vi, .vi_offset = vi_offset };
+            },
+            .value => |next_vi| {
+                parent_vi = next_vi;
+                offset += parent_vi.get(isel).offset_from_parent;
+                continue :parent parent_vi.parent(isel);
+            },
+            .address, .constant, .stack_address => return null,
+        }
+    }
+
+    /// A pointer that is a stack address is folded into the accesses.
+    fn ptr(isel: *Select, vi: Value.Index, chunks: []const CopyChunk) CopyBase {
+        switch (vi.parent(isel)) {
+            else => {},
+            .stack_address => |stack_address| if (fits(stack_address.offset, chunks)) return .{
+                .ra = stack_address.base,
+                .offset = stack_address.offset,
+                .kind = .direct,
+                .vi = vi,
+                .vi_offset = 0,
+            },
+        }
+        return .{ .ra = .zr, .offset = 0, .kind = .ptr, .vi = vi, .vi_offset = 0 };
+    }
+
+    /// Whether every access of `chunks` from `offset` has an immediate offset.
+    fn fits(offset: i65, chunks: []const CopyChunk) bool {
+        for (chunks) |chunk| {
+            const width: u8 = @min(chunk.size, 16);
+            var chunk_offset = offset + chunk.offset;
+            while (chunk_offset < offset + chunk.offset + chunk.size) : (chunk_offset += width) {
+                if (chunk_offset >= 0 and @rem(chunk_offset, width) == 0 and
+                    @divExact(chunk_offset, width) < 1 << 12) continue;
+                if (std.math.cast(i9, chunk_offset) != null) continue;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Loads or stores `chunk` of the operand with `regs`.
+    fn emitChunk(base: CopyBase, isel: *Select, comptime is_load: bool, chunk: CopyChunk, regs: []const Register.Alias) !void {
+        const offset = base.offset + chunk.offset;
+        if (chunk.size == 32) {
+            if (std.math.cast(i10, offset)) |pair_offset| if (@rem(pair_offset, 16) == 0) {
+                return isel.emit(if (is_load)
+                    .ldp(regs[0].q(), regs[1].q(), .{ .signed_offset = .{ .base = base.ra.x(), .offset = pair_offset } })
+                else
+                    .stp(regs[0].q(), regs[1].q(), .{ .signed_offset = .{ .base = base.ra.x(), .offset = pair_offset } }));
+            };
+            if (is_load) {
+                try isel.loadReg(regs[1], 16, .unsigned, base.ra, offset + 16);
+                try isel.loadReg(regs[0], 16, .unsigned, base.ra, offset);
+            } else {
+                try isel.storeReg(regs[1], 16, base.ra, offset + 16);
+                try isel.storeReg(regs[0], 16, base.ra, offset);
+            }
+            return;
+        }
+        if (is_load)
+            try isel.loadReg(regs[0], chunk.size, .unsigned, base.ra, offset)
+        else
+            try isel.storeReg(regs[0], chunk.size, base.ra, offset);
+    }
+};
+
+/// Emits an inline copy of `size` bytes from `src` to `dst` (`copyChunks`).
+/// With `overlap` (memmove), the operands may overlap, so every byte is loaded
+/// before any is stored; otherwise (memcpy) they must not overlap.
+/// Returns false, having emitted nothing, if the copy should call a function instead.
+fn copyInline(isel: *Select, dst: CopyOperand, src: CopyOperand, size: u64, overlap: bool) !bool {
+    if (size == 0 or size > @as(u64, if (overlap) inline_move_max_size else inline_copy_max_size)) return false;
+    if (isel.target.cpu.has(.aarch64, .strict_align)) return false;
+    var chunks_buf: [inline_copy_max_size / 32 + 2]CopyChunk = undefined;
+    const chunks = copyChunks(size, &chunks_buf);
+
+    // Without overlap, the chunks reuse the same registers.
+    var regs_needed: usize = 0;
+    for (chunks) |chunk| regs_needed = if (overlap) regs_needed + chunk.regs() else @max(regs_needed, chunk.regs());
+    var regs_buf: [inline_move_max_size / 16 + 1]Register.Alias = undefined;
+    var regs_len: usize = 0;
+    defer for (regs_buf[0..regs_len]) |ra| isel.freeReg(ra);
+    while (regs_len < regs_needed) : (regs_len += 1) switch (isel.tryAllocVecReg()) {
+        .allocated => |ra| regs_buf[regs_len] = ra,
+        // Under register pressure the call, which spills anyway, is no worse.
+        .fill_candidate, .out_of_registers => return false,
+    };
+
+    var bases: [2]CopyBase = undefined;
+    var bases_len: usize = 0;
+    defer for (bases[0..bases_len]) |base| if (base.kind == .address) isel.freeReg(base.ra);
+    for ([_]CopyOperand{ dst, src }) |operand| {
+        switch (operand) {
+            .ptr => |vi| bases[bases_len] = CopyBase.ptr(isel, vi, chunks),
+            .value => |value| bases[bases_len] = CopyBase.direct(isel, value.vi, value.offset, chunks) orelse switch (isel.tryAllocIntReg()) {
+                .allocated => |ra| .{ .ra = ra, .offset = 0, .kind = .address, .vi = value.vi, .vi_offset = value.offset },
+                .fill_candidate, .out_of_registers => return false,
+            },
+        }
+        bases_len += 1;
+    }
+    // Materializing a pointer cannot fail softly, so it comes last.
+    var mats: [2]?Value.Materialize = .{ null, null };
+    for ([_]CopyOperand{ dst, src }, &bases, &mats) |operand, *base, *mat| switch (operand) {
+        .ptr => |vi| if (base.kind == .ptr) {
+            mat.* = try vi.matReg(isel);
+            base.* = .{ .ra = mat.*.?.ra, .offset = 0, .kind = .ptr, .vi = vi, .vi_offset = 0 };
+        },
+        .value => {},
+    };
+    const dst_base = bases[0];
+    const src_base = bases[1];
+
+    // Emitted backwards.
+    const regs = regs_buf[0..regs_len];
+    if (overlap) {
+        var regs_end = regs.len;
+        var chunk_index = chunks.len;
+        while (chunk_index > 0) {
+            chunk_index -= 1;
+            const chunk = chunks[chunk_index];
+            try dst_base.emitChunk(isel, false, chunk, regs[regs_end - chunk.regs() .. regs_end]);
+            regs_end -= chunk.regs();
+        }
+        regs_end = regs.len;
+        chunk_index = chunks.len;
+        while (chunk_index > 0) {
+            chunk_index -= 1;
+            const chunk = chunks[chunk_index];
+            try src_base.emitChunk(isel, true, chunk, regs[regs_end - chunk.regs() .. regs_end]);
+            regs_end -= chunk.regs();
+        }
+    } else {
+        var chunk_index = chunks.len;
+        while (chunk_index > 0) {
+            chunk_index -= 1;
+            const chunk = chunks[chunk_index];
+            try dst_base.emitChunk(isel, false, chunk, regs);
+            try src_base.emitChunk(isel, true, chunk, regs);
+        }
+    }
+
+    for (&bases, &mats) |*base, mat| switch (base.kind) {
+        .direct => {},
+        .ptr => try mat.?.finish(isel),
+        .address => {
+            // `paramAddressAt` frees the base register first.
+            base.kind = .direct;
+            try call.paramAddressAt(isel, base.vi, base.vi_offset, base.ra);
+            // An indirect value's pointer can now live in the base register
+            // (for example an incoming argument); only free a plain scratch.
+            if (isel.live_registers.get(base.ra) == .allocating) isel.freeReg(base.ra);
+        },
+    };
+    return true;
 }
 
 const DomInt = u8;
@@ -12532,6 +14473,7 @@ pub fn tryAllocIntReg(isel: *Select) TryAllocRegResult {
     while (true) : (ra = @fromBackingInt(@intCast(@backingInt(ra) + 1))) {
         if (ra == .r18) continue; // The Platform Register
         if (ra == Register.Alias.fp) continue;
+        if (isel.promotion.pinned.contains(ra)) continue;
         const live_vi = isel.live_registers.getPtr(ra);
         switch (live_vi.*) {
             _ => switch (failed_result) {
@@ -12558,7 +14500,10 @@ pub fn allocIntReg(isel: *Select) !Register.Alias {
             isel.reserveReg(ra);
             return ra;
         },
-        .out_of_registers => return isel.fail("ran out of registers", .{}),
+        .out_of_registers => {
+            if (isel.promotion.enabled) return error.RetryWithoutPromotion;
+            return isel.fail("ran out of registers", .{});
+        },
     }
 }
 
@@ -12566,6 +14511,7 @@ pub fn tryAllocVecReg(isel: *Select) TryAllocRegResult {
     var failed_result: TryAllocRegResult = .out_of_registers;
     var ra: Register.Alias = .v0;
     while (true) : (ra = @fromBackingInt(@intCast(@backingInt(ra) + 1))) {
+        if (isel.promotion.pinned.contains(ra)) continue;
         const live_vi = isel.live_registers.getPtr(ra);
         switch (live_vi.*) {
             _ => switch (failed_result) {
@@ -12592,7 +14538,10 @@ pub fn allocVecReg(isel: *Select) !Register.Alias {
             isel.reserveReg(ra);
             return ra;
         },
-        .out_of_registers => return isel.fail("ran out of registers", .{}),
+        .out_of_registers => {
+            if (isel.promotion.enabled) return error.RetryWithoutPromotion;
+            return isel.fail("ran out of registers", .{});
+        },
     }
 }
 
@@ -12659,6 +14608,23 @@ pub fn use(isel: *Select, air_ref: Air.Inst.Ref) !Value.Index {
             @backingInt(air_inst_index),
         });
         if (stack_address) |address| vi.setParent(isel, .{ .stack_address = address });
+        // A load of a promoted local that no store separates from its uses
+        // prefers the local's register: the load is then free.
+        if (isel.promotion.enabled) {
+            if (isel.promotion.local_loads.get(air_inst_index)) |load| if (load.aliasable) {
+                const local = isel.promotion.locals.values()[load.local];
+                if (local.ra != .zr) vi.setHint(isel, local.ra);
+            };
+            if (isel.promotion.pinned_value_regs.count() > 0) if (isel.promotion.pinned_values.get(air_inst_index)) |value| {
+                if (value.ra != .zr) if (value.pair) {
+                    // Split now so that each part has its register.
+                    try isel.values.ensureUnusedCapacity(zcu.gpa, 2);
+                    vi.setParts(isel, 2);
+                    vi.addPart(isel, 0, 8).setPin(isel, value.ra);
+                    vi.addPart(isel, 8, 8).setPin(isel, value.ra2);
+                } else vi.setPin(isel, value.ra);
+            };
+        }
         live_gop.value_ptr.* = vi.ref(isel);
         break :vi_ty .{ vi, ty };
     } else vi_ty: {
@@ -12711,6 +14677,13 @@ fn constantOffsetPointer(isel: *Select, inst: Air.Inst.Index) ?struct { Air.Inst
         },
         .optional_payload_ptr, .ptr_slice_ptr_ptr => return .{ data.ty_op.operand, 0 },
         .ptr_slice_len_ptr => return .{ data.ty_op.operand, 8 },
+        .ptr_elem_ptr => {
+            const ptr_info = data.ty_pl.ty.ptrInfo(zcu);
+            if (ptr_info.flags.vector_index != .none or ptr_info.packed_offset.host_size > 0) return null;
+            const bin_op = isel.air.extraData(Air.Bin, data.ty_pl.payload).data;
+            const index = Constant.fromInterned(bin_op.rhs.toInterned() orelse return null).getUnsignedInt(zcu) orelse return null;
+            return .{ bin_op.lhs, std.math.mul(u64, ZigType.fromInterned(ptr_info.child).abiSize(zcu), index) catch return null };
+        },
         .struct_field_ptr => {
             const extra = isel.air.extraData(Air.StructField, data.ty_pl.payload).data;
             return .{ extra.struct_operand, codegen.fieldOffset(
@@ -12751,11 +14724,80 @@ fn derivedStackAddress(isel: *Select, inst: Air.Inst.Index) Error!?Value.Indirec
     const operand_vi = try isel.use(operand);
     return switch (operand_vi.parent(isel)) {
         else => null,
-        .stack_address => |stack_address| if (std.math.cast(u24, @as(u64, @intCast(stack_address.offset)) + offset)) |total|
+        .stack_address => |stack_address| if (std.math.cast(u24, std.math.add(u64, @intCast(stack_address.offset), offset) catch return null)) |total|
             .{ .base = stack_address.base, .offset = total }
         else
             null,
     };
+}
+
+/// Records a load or store through `ptr` that may use the operand of the
+/// constant offset pointer `ptr` instead (`accessBase`). `ptr` must be defined
+/// in the innermost loop around the access: its own use of the operand is
+/// then in that loop too, so the operand's loop liveness does not change. A
+/// pointer into a local is a stack address already.
+fn analyzeOffsetAccess(isel: *Select, access_inst: Air.Inst.Index, ptr: Air.Inst.Ref) !void {
+    const ptr_inst = ptr.toIndex() orelse return;
+    const operand, const offset, const is_slice = isel.accessOffsetPointer(ptr_inst) orelse return;
+    if (offset == 0) return;
+    var root = if (is_slice) null else operand.toIndex();
+    while (root) |root_inst| switch (isel.air.instructions.items(.tag)[@backingInt(root_inst)]) {
+        .alloc, .ret_ptr => return,
+        else => root = (isel.constantOffsetPointer(root_inst) orelse break)[0].toIndex(),
+    };
+    if (isel.active_loops.getLastOrNull()) |active_loop|
+        if ((isel.def_order.getIndex(ptr_inst) orelse return) < active_loop.get(isel).def_order) return;
+    try isel.offset_accesses.put(isel.pt.zcu.gpa, access_inst, {});
+}
+
+/// The operand and constant offset of `ptr_inst` as `constantOffsetPointer`
+/// finds them, or for a `slice_elem_ptr` at a comptime-known index the slice
+/// whose pointer the offset is from (then true).
+fn accessOffsetPointer(isel: *Select, ptr_inst: Air.Inst.Index) ?struct { Air.Inst.Ref, u64, bool } {
+    const zcu = isel.pt.zcu;
+    if (isel.air.instructions.items(.tag)[@backingInt(ptr_inst)] != .slice_elem_ptr) {
+        const operand, const offset = isel.constantOffsetPointer(ptr_inst) orelse return null;
+        return .{ operand, offset, false };
+    }
+    const ty_pl = isel.air.instructions.items(.data)[@backingInt(ptr_inst)].ty_pl;
+    const bin_op = isel.air.extraData(Air.Bin, ty_pl.payload).data;
+    const index = Constant.fromInterned(bin_op.rhs.toInterned() orelse return null).getUnsignedInt(zcu) orelse return null;
+    return .{ bin_op.lhs, std.math.mul(u64, ty_pl.ty.childType(zcu).abiSize(zcu), index) catch return null, true };
+}
+
+/// The base to access `size` bytes through `ptr` for `access_inst`. If
+/// `analyzeOffsetAccess` recorded the access and no later use needs the
+/// pointer itself, this uses the pointer's operand and folds the constant
+/// offset into the access when it fits, so the pointer need not be computed.
+fn accessBase(isel: *Select, access_inst: Air.Inst.Index, ptr: Air.Inst.Ref, size: u64) !MemoryBase {
+    if (isel.offset_accesses.contains(access_inst)) fold: {
+        const ptr_inst = ptr.toIndex().?;
+        if (isel.live_values.contains(ptr_inst)) break :fold;
+        const operand, const offset, const is_slice = isel.accessOffsetPointer(ptr_inst).?;
+        if (!accessOffsetFits(size, offset)) break :fold;
+        const operand_vi = try isel.use(operand);
+        var base: MemoryBase = try .init(isel, if (is_slice) slice_ptr: {
+            var ptr_part_it = operand_vi.field(isel.air.typeOf(operand, &isel.pt.zcu.intern_pool), 0, 8);
+            break :slice_ptr (try ptr_part_it.only(isel)).?;
+        } else operand_vi);
+        base.offset += offset;
+        return base;
+    }
+    return .init(isel, try isel.use(ptr));
+}
+
+/// Whether an access of `size` bytes at `offset` from a base register, split
+/// into parts or not, encodes without scratch address registers.
+fn accessOffsetFits(size: u64, offset: u64) bool {
+    return offset +| size <= 4096 or memoryOffsetFits(size, offset);
+}
+
+/// The byte offset of the element at `index` when it is comptime-known and
+/// an access of the element there fits `accessOffsetFits`.
+fn constantElemOffset(isel: *Select, index: Air.Inst.Ref, elem_size: u64) ?u64 {
+    const index_val = Constant.fromInterned(index.toInterned() orelse return null).getUnsignedInt(isel.pt.zcu) orelse return null;
+    const offset = std.math.mul(u64, elem_size, index_val) catch return null;
+    return if (accessOffsetFits(elem_size, offset)) offset else null;
 }
 
 /// Whether `loadReg`/`storeReg` of `size` bytes at `offset` from a base
@@ -12844,6 +14886,40 @@ pub fn fill(isel: *Select, dst_ra: Register.Alias) Error!bool {
     return true;
 }
 
+/// Frees `ra`, which a branch reserved before selecting the path it skips, so
+/// that the branch can reserve it again. A value which that path left live in `ra` is
+/// moved elsewhere at the start of the path, the only one that uses it.
+/// Unlike `fill`, this never displaces another live value, such as one in
+/// the moved value's hint register: the moves are only emitted on that path,
+/// so every other value must stay where both paths expect it.
+fn vacateBranchReg(isel: *Select, ra: Register.Alias) !void {
+    const live_vi = isel.live_registers.getPtr(ra);
+    const vi = switch (live_vi.*) {
+        _ => |vi| vi,
+        .allocating => return isel.promotionBug("branch register {t} is not free", .{ra}),
+        .free => return,
+    };
+    switch (if (vi.isVector(isel)) isel.tryAllocVecReg() else isel.tryAllocIntReg()) {
+        .allocated => |new_ra| {
+            try vi.liveIn(isel, new_ra, comptime &.initFill(.free));
+            const new_live_vi = isel.live_registers.getPtr(new_ra);
+            assert(new_live_vi.* == .allocating);
+            new_live_vi.* = vi;
+        },
+        .fill_candidate, .out_of_registers => assert(try isel.fillMemory(ra)),
+    }
+    assert(live_vi.* == .free);
+}
+
+/// Reloads every live value from memory at this point, for comparisons that
+/// take registers between several branches to it: a value they displaced would
+/// be reloaded after some of the branches only.
+fn vacateLiveRegisters(isel: *Select) !void {
+    for (merge_registers) |ra| {
+        if (!isel.promotion.pinned_value_regs.contains(ra)) _ = try isel.fillMemory(ra);
+    }
+}
+
 fn fillMemory(isel: *Select, dst_ra: Register.Alias) Error!bool {
     const dst_live_vi = isel.live_registers.getPtr(dst_ra);
     const dst_vi = switch (dst_live_vi.*) {
@@ -12899,6 +14975,13 @@ fn fillMemory(isel: *Select, dst_ra: Register.Alias) Error!bool {
     dst_live_vi.* = .free;
     return true;
 }
+
+const merge_registers = blk: {
+    var registers: [31 + 32]Register.Alias = undefined;
+    for (0..31) |i| registers[i] = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + i));
+    for (0..32) |i| registers[31 + i] = @fromBackingInt(@intCast(@backingInt(Register.Alias.v0) + i));
+    break :blk registers;
+};
 
 /// Merges possibly differing value tracking into a consistent state.
 ///
@@ -12977,10 +15060,35 @@ fn merge(
     expected_live_registers: *const LiveRegisters,
     comptime opts: struct { fill_extra: bool = false },
 ) !void {
-    var live_reg_it = isel.live_registers.iterator();
-    while (live_reg_it.next()) |live_reg_entry| {
-        const ra = live_reg_entry.key;
-        const actual_vi = live_reg_entry.value;
+    // A pinned value's register holds nothing else, so the value is simply
+    // live there before the merge if it is live on either side.
+    var pinned_it = isel.promotion.pinned_value_regs.iterator();
+    while (pinned_it.next()) |ra| {
+        const actual_vi = isel.live_registers.getPtr(ra);
+        const expected_vi = expected_live_registers.get(ra);
+        // The register may also be taken (`.allocating`) by an operand that
+        // is the value itself and becomes live there again.
+        const locked = actual_vi.* == .allocating or expected_vi == .allocating;
+        const vi: Value.Index = switch (actual_vi.*) {
+            _ => |vi| vi,
+            .allocating, .free => switch (expected_vi) {
+                _ => |vi| vi,
+                .allocating, .free => .free,
+            },
+        };
+        // While the operand holds the register, the value is not live in it:
+        // another use copies it out of the register (`matReg`), and the
+        // operand makes it live there again when it finishes.
+        if (vi != .free) vi.get(isel).location_payload.small.register = if (locked) .zr else ra;
+        actual_vi.* = if (locked) .allocating else vi;
+    }
+    // The pinned pass also restores a value's recorded register when both
+    // states already agree, so it must run before this check.
+    if (!opts.fill_extra and std.mem.eql(Value.Index, &isel.live_registers.values, &expected_live_registers.values)) return;
+
+    for (merge_registers) |ra| {
+        if (isel.promotion.pinned_value_regs.contains(ra)) continue;
+        const actual_vi = isel.live_registers.getPtr(ra);
         const expected_vi = expected_live_registers.get(ra);
         switch (expected_vi) {
             else => switch (actual_vi.*) {
@@ -12991,10 +15099,9 @@ fn merge(
             .free => {},
         }
     }
-    live_reg_it = isel.live_registers.iterator();
-    while (live_reg_it.next()) |live_reg_entry| {
-        const ra = live_reg_entry.key;
-        const actual_vi = live_reg_entry.value;
+    for (merge_registers) |ra| {
+        if (isel.promotion.pinned_value_regs.contains(ra)) continue;
+        const actual_vi = isel.live_registers.getPtr(ra);
         const expected_vi = expected_live_registers.get(ra);
         switch (expected_vi) {
             _ => {
@@ -13004,7 +15111,9 @@ fn merge(
                         assert(actual_vi.* == .free);
                     },
                     .allocating => actual_vi.* = .free,
-                    .free => unreachable,
+                    // A reload for an earlier register spilled the value
+                    // here to use the register as scratch.
+                    .free => {},
                 }
                 try expected_vi.liveIn(isel, ra, expected_live_registers);
             },
@@ -13015,10 +15124,9 @@ fn merge(
             .free => if (opts.fill_extra) assert(try isel.fillMemory(ra) and actual_vi.* == .free),
         }
     }
-    live_reg_it = isel.live_registers.iterator();
-    while (live_reg_it.next()) |live_reg_entry| {
-        const ra = live_reg_entry.key;
-        const actual_vi = live_reg_entry.value;
+    for (merge_registers) |ra| {
+        if (isel.promotion.pinned_value_regs.contains(ra)) continue;
+        const actual_vi = isel.live_registers.getPtr(ra);
         const expected_vi = expected_live_registers.get(ra);
         switch (expected_vi) {
             _ => {
@@ -13412,7 +15520,12 @@ pub fn checkVectorCallConv(isel: *Select, func_type: InternPool.Key.FuncType) !v
 }
 
 fn vectorAbiMatchesLlvm(isel: *Select, ty: ZigType) bool {
-    const info = isel.vectorAbi(ty) orelse return true;
+    const info = isel.vectorAbi(ty) orelse {
+        const zcu = isel.pt.zcu;
+        // Passed in memory or as the scalar of a single lane, except for lanes
+        // that fit one register only before they are promoted.
+        return !ty.isVector(zcu) or ty.bitSize(zcu) > 128 or ty.vectorLen(zcu) == 1;
+    };
     if (std.math.isPowerOfTwo(info.lanes)) return true;
     return info.lane_bits == @max(8, std.math.ceilPowerOfTwo(u16, info.bits) catch unreachable);
 }

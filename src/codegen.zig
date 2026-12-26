@@ -756,8 +756,7 @@ fn lowerUavRef(
     log.debug("lowerUavRef: ty = {f}", .{uav_ty.fmt(zcu)});
 
     if (!is_fn_body and !uav_ty.hasRuntimeBits(zcu)) {
-        try w.splatByteAll(0xaa, ptr_width_bytes);
-        return;
+        return writeZeroBitAddr(w, target, Type.fromInterned(uav.orig_ty).ptrAlignment(zcu));
     }
 
     switch (lf.tag) {
@@ -785,6 +784,20 @@ fn lowerUavRef(
     try w.splatByteAll(0, ptr_width_bytes); // overwritten by relocation
 }
 
+/// Writes the address of a value without runtime bits: `0xaa` bytes, rounded up to its
+/// alignment, the same address the backends use when they lower such a pointer.
+fn writeZeroBitAddr(w: *std.Io.Writer, target: *const std.Target, alignment: InternPool.Alignment) link.EmitError!void {
+    const endian = target.cpu.arch.endian();
+    switch (target.ptrBitWidth()) {
+        inline 16, 32, 64 => |bits| {
+            const Addr = @Int(.unsigned, bits);
+            const addr: Addr = @truncate(alignment.forward(@as(Addr, @truncate(0xaaaaaaaaaaaaaaaa))));
+            try w.writeInt(Addr, addr, endian);
+        },
+        else => unreachable,
+    }
+}
+
 fn lowerNavRef(
     lf: *link.File,
     pt: Zcu.PerThread,
@@ -800,8 +813,7 @@ fn lowerNavRef(
     const nav_ty = Type.fromInterned(ip.getNav(nav_index).resolved.?.type);
 
     if (!nav_ty.isRuntimeFnOrHasRuntimeBits(zcu) and ip.getNav(nav_index).getExtern(ip) == null) {
-        try w.splatByteAll(0xaa, ptr_width_bytes);
-        return;
+        return writeZeroBitAddr(w, target, zcu.navAlignment(nav_index));
     }
 
     switch (lf.tag) {

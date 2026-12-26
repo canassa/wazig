@@ -10169,7 +10169,8 @@ fn memset(cg: *CodeGen, elem_ty: Type, ptr: WValue, raw_len: WValue, value: WVal
     }
     // When bulk_memory_opt is enabled, we lower it to wasm's memset instruction.
     // If not, we lower it ourselves.
-    if (cg.target.cpu.has(.wasm, .bulk_memory_opt) and abi_size == 1) {
+    // A promoted value lives in locals, so it goes through `store` below.
+    if (cg.target.cpu.has(.wasm, .bulk_memory_opt) and abi_size == 1 and value != .promoted) {
         const len0_ok = cg.target.cpu.has(.wasm, .nontrapping_bulk_memory_len0);
         const emit_check = !(len0_ok or len_known_neq_0);
 

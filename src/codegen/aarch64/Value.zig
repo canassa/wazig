@@ -39,7 +39,10 @@ pub const Flags = packed struct(u32) {
     location_tag: Location.Tag,
     parts_len_minus_one: std.math.IntFittingRange(0, Value.max_parts - 1),
     is_padding: bool = false,
-    unused: u17 = 0,
+    /// The register reserved for this value for the whole function
+    /// (`Promotion`), as the backing integer of its alias; 0 for none.
+    pin: u7 = 0,
+    unused: u10 = 0,
 };
 
 pub const Parent = union(enum(u3)) {
@@ -177,6 +180,19 @@ pub const Index = enum(u32) {
 
     pub fn setHint(vi: Value.Index, isel: *Select, new_hint: Register.Alias) void {
         vi.get(isel).location_payload.small.hint = new_hint;
+    }
+
+    pub fn setPin(vi: Value.Index, isel: *Select, pin_ra: Register.Alias) void {
+        assert(@backingInt(pin_ra) != 0);
+        vi.get(isel).flags.pin = @backingInt(pin_ra);
+    }
+
+    /// The register this value always lives in, if it has one.
+    pub fn pin(vi: Value.Index, isel: *Select) ?Register.Alias {
+        return switch (vi.get(isel).flags.pin) {
+            0 => null,
+            else => |pin_ra| @fromBackingInt(pin_ra),
+        };
     }
 
     pub fn hint(vi: Value.Index, isel: *Select) ?Register.Alias {
@@ -409,7 +425,10 @@ pub const Index = enum(u32) {
                     part_size = next_size;
                     continue;
                 }
-                const register_size: u64 = if (dst_part.isVector(isel) and src_part.isVector(isel)) 16 else 8;
+                // A larger part can still hold a vector register's worth of
+                // floats, which must not be split into general registers.
+                const register_size: u64 = if (part_size > 16 or
+                    (dst_part.isVector(isel) and src_part.isVector(isel))) 16 else 8;
                 if (part_size > register_size) {
                     part_size = register_size;
                     continue;
@@ -673,6 +692,27 @@ pub const Index = enum(u32) {
                 break :unwrapped_res_part_ra unwrapped_part_ra;
             };
             defer if (unwrapped_res_part_ra != wrapped_res_part_ra) isel.freeReg(unwrapped_res_part_ra);
+            if (int_info.bits <= 64) {
+                // A constant operand is an immediate (either operand of an addition).
+                var imm_lhs_vi = lhs_vi;
+                var imm_rhs_vi = rhs_vi;
+                if (op == .add and isel.constantImmediate(imm_rhs_vi) == null)
+                    std.mem.swap(Value.Index, &imm_lhs_vi, &imm_rhs_vi);
+                const sf: codegen.aarch64.encoding.Register.GeneralSize = if (part_size <= 4) .word else .doubleword;
+                if (isel.constantImmediate(imm_rhs_vi)) |imm| if (AddSubtractImmediate.encode(op, imm, sf)) |enc| {
+                    var lhs_part_it = imm_lhs_vi.field(ty, 0, part_size);
+                    const lhs_part_mat = try (try lhs_part_it.only(isel)).?.matReg(isel);
+                    try enc.emit(isel, need_carry, switch (sf) {
+                        .word => unwrapped_res_part_ra.w(),
+                        .doubleword => unwrapped_res_part_ra.x(),
+                    }, switch (sf) {
+                        .word => lhs_part_mat.ra.w(),
+                        .doubleword => lhs_part_mat.ra.x(),
+                    });
+                    try lhs_part_mat.finish(isel);
+                    return;
+                };
+            }
             var lhs_part_it = lhs_vi.field(ty, part_offset, part_size);
             const lhs_part_vi = try lhs_part_it.only(isel);
             const lhs_part_mat = try lhs_part_vi.?.matReg(isel);
@@ -767,6 +807,13 @@ pub const Index = enum(u32) {
         split: bool = true,
         wrap: ?std.lang.Type.Int = null,
         expected_live_registers: *const LiveRegisters = &.initFill(.free),
+        /// The memory is the value's own stack slot: a loaded part is not
+        /// stored back to it, and a part not live in a register is not loaded.
+        in_place: bool = false,
+        /// `store` only: the value is stored this many times, `repeat_stride`
+        /// bytes apart, from one register per part.
+        repeat_count: u64 = 1,
+        repeat_stride: u64 = 0,
     };
 
     pub fn load(
@@ -789,7 +836,7 @@ pub const Index = enum(u32) {
                 assert(part_it.only() == null);
                 break :only;
             }
-            const part_ra = if (try part_vi.defReg(isel)) |part_ra|
+            const part_ra = if (try part_vi.defRegAdvanced(isel, .{ .store_home = !opts.in_place })) |part_ra|
                 part_ra
             else if (opts.@"volatile")
                 .zr
@@ -833,6 +880,7 @@ pub const Index = enum(u32) {
                 } else null,
             },
             .expected_live_registers = opts.expected_live_registers,
+            .in_place = opts.in_place,
         });
         return used;
     }
@@ -858,7 +906,11 @@ pub const Index = enum(u32) {
                 break :only;
             }
             const part_mat = try part_vi.matReg(isel);
-            try isel.storeReg(part_mat.ra, part_size, base_ra, opts.offset);
+            var repeat = opts.repeat_count;
+            while (repeat > 0) {
+                repeat -= 1;
+                try isel.storeReg(part_mat.ra, part_size, base_ra, opts.offset + repeat * opts.repeat_stride);
+            }
             return part_mat.finish(isel);
         }
         while (part_it.next()) |part_vi| try part_vi.store(isel, root_ty, base_ra, .{
@@ -866,6 +918,8 @@ pub const Index = enum(u32) {
             .offset = opts.offset + part_vi.get(isel).offset_from_parent,
             .@"volatile" = opts.@"volatile",
             .split = opts.split,
+            .repeat_count = opts.repeat_count,
+            .repeat_stride = opts.repeat_stride,
             .wrap = switch (part_it.remaining) {
                 else => null,
                 0 => if (opts.wrap) |wrap| .{
@@ -932,6 +986,16 @@ pub const Index = enum(u32) {
                 live_vi.* = .allocating;
                 break :mat_ra mat_ra;
             }
+            // Taken already by another operand that is this value: the
+            // value is copied for this one (see `Materialize.finish`).
+            if (vi.pin(isel)) |pin_ra| switch (isel.live_registers.get(pin_ra)) {
+                _ => return isel.promotionBug("pinned register {t} is not free", .{pin_ra}),
+                .allocating => {},
+                .free => {
+                    isel.reserveReg(pin_ra);
+                    break :mat_ra pin_ra;
+                },
+            };
             if (vi.hint(isel)) |hint_ra| if (isel.live_registers.get(hint_ra) == .free) {
                 isel.reserveReg(hint_ra);
                 isel.saved_registers.insert(hint_ra);
@@ -970,10 +1034,20 @@ pub const Index = enum(u32) {
             .split = false,
             .wrap = opts.wrap,
             .expected_live_registers = opts.expected_live_registers,
+            // Normalizing an integer's top part also normalizes its memory.
+            .in_place = if (opts.wrap) |wrap| wrap.bits == 8 * def_vi.size(isel) else true,
         });
     }
 
     pub fn defReg(def_vi: Value.Index, isel: *Select) !?Register.Alias {
+        return def_vi.defRegAdvanced(isel, .{});
+    }
+
+    pub fn defRegAdvanced(def_vi: Value.Index, isel: *Select, opts: struct {
+        /// Store the definition to the stack slot that holds the value. Off when
+        /// the definition is loaded from that slot: memory already holds it.
+        store_home: bool = true,
+    }) !?Register.Alias {
         var vi = def_vi;
         var offset: i65 = 0;
         var def_ra: ?Register.Alias = null;
@@ -1031,6 +1105,34 @@ pub const Index = enum(u32) {
                         const part_mat = try part_vi.matReg(isel);
                         const part_int_ra = if (!ra.isVector() and part_mat.ra.isVector()) try isel.allocIntReg() else part_mat.ra;
                         defer if (part_int_ra != part_mat.ra) isel.freeReg(part_int_ra);
+                        if (ra.isVector() and part_offset % part_size != 0) {
+                            // A part that straddles lanes of its own size (an
+                            // 8-byte part at offset 4 of a 16-byte value): insert
+                            // it a lane at a time, in the widest lanes that both
+                            // its offset and its size are multiples of.
+                            assert(part_offset + part_size <= vi_size);
+                            const lane_log2: u2 = @intCast(@min(@ctz(part_offset), @ctz(part_size), 3));
+                            const lane = @as(u64, 1) << lane_log2;
+                            const src_ra = if (part_mat.ra.isVector()) part_mat.ra else try isel.allocVecReg();
+                            defer if (src_ra != part_mat.ra) isel.freeReg(src_ra);
+                            for (0..@intCast(part_size / lane)) |lane_index| {
+                                const dst_lane = part_offset / lane + lane_index;
+                                try isel.emit(switch (lane_log2) {
+                                    0 => .ins(ra.@"b[]"(@intCast(dst_lane)), src_ra.@"b[]"(@intCast(lane_index))),
+                                    1 => .ins(ra.@"h[]"(@intCast(dst_lane)), src_ra.@"h[]"(@intCast(lane_index))),
+                                    2 => .ins(ra.@"s[]"(@intCast(dst_lane)), src_ra.@"s[]"(@intCast(lane_index))),
+                                    3 => .ins(ra.@"d[]"(@intCast(dst_lane)), src_ra.@"d[]"(@intCast(lane_index))),
+                                });
+                            }
+                            // Emitted backwards: this runs before the inserts.
+                            if (src_ra != part_mat.ra) try isel.emit(switch (part_size) {
+                                else => unreachable,
+                                2, 4 => .fmov(src_ra.s(), .{ .register = part_mat.ra.w() }),
+                                8 => .fmov(src_ra.d(), .{ .register = part_mat.ra.x() }),
+                            });
+                            try part_mat.finish(isel);
+                            continue;
+                        }
                         try isel.emit(if (ra.isVector()) emit: {
                             assert(part_offset + part_size <= vi_size);
                             assert(part_offset % part_size == 0);
@@ -1111,6 +1213,7 @@ pub const Index = enum(u32) {
                 // Uses rematerialize stack addresses, so the definition is unused.
                 .unallocated, .stack_address => return def_ra,
                 .stack_slot => |stack_slot| {
+                    if (!opts.store_home) return def_ra;
                     offset += stack_slot.offset;
                     const def_is_vector = def_vi.isVector(isel);
                     const ra = def_ra orelse if (def_is_vector) try isel.allocVecReg() else try isel.allocIntReg();
@@ -1253,6 +1356,10 @@ pub const Index = enum(u32) {
         expected_live_registers: *const LiveRegisters,
     ) !void {
         try vi.liveIn(isel, src_ra, expected_live_registers);
+        // Moving the parts out of `src_ra` can need a scratch register and
+        // spill another part to the stack slot, so the slot is looked up
+        // after, and stored first, while `src_ra` still holds the value.
+        try vi.spillReg(isel, src_ra, 0, expected_live_registers);
         const offset_from_parent, const parent_vi = vi.valueParent(isel);
         switch (parent_vi.parent(isel)) {
             .unallocated => {},
@@ -1264,7 +1371,6 @@ pub const Index = enum(u32) {
             ),
             else => unreachable,
         }
-        try vi.spillReg(isel, src_ra, 0, expected_live_registers);
     }
 
     pub fn spillReg(
@@ -1293,33 +1399,7 @@ pub const Index = enum(u32) {
             if (src_ra.isVector()) {
                 assert(start_offset % part_size == 0);
                 assert(start_offset + part_size <= 16);
-                try isel.emit(switch (part_size) {
-                    else => unreachable,
-                    1 => if (dst_ra.isVector())
-                        .dup(dst_ra.b(), src_ra.@"b[]"(@intCast(start_offset)))
-                    else switch (part_vi.signedness(isel)) {
-                        .unsigned => .umov(dst_ra.w(), src_ra.@"b[]"(@intCast(start_offset))),
-                        .signed => .smov(dst_ra.w(), src_ra.@"b[]"(@intCast(start_offset))),
-                    },
-                    2 => if (dst_ra.isVector())
-                        .dup(dst_ra.h(), src_ra.@"h[]"(@intCast(start_offset / 2)))
-                    else switch (part_vi.signedness(isel)) {
-                        .unsigned => .umov(dst_ra.w(), src_ra.@"h[]"(@intCast(start_offset / 2))),
-                        .signed => .smov(dst_ra.w(), src_ra.@"h[]"(@intCast(start_offset / 2))),
-                    },
-                    4 => if (dst_ra.isVector())
-                        .dup(dst_ra.s(), src_ra.@"s[]"(@intCast(start_offset / 4)))
-                    else
-                        .umov(dst_ra.w(), src_ra.@"s[]"(@intCast(start_offset / 4))),
-                    8 => if (dst_ra.isVector())
-                        .dup(dst_ra.d(), src_ra.@"d[]"(@intCast(start_offset / 8)))
-                    else
-                        .umov(dst_ra.x(), src_ra.@"d[]"(@intCast(start_offset / 8))),
-                    16 => if (dst_ra.isVector())
-                        .orr(dst_ra.@"16b"(), src_ra.@"16b"(), .{ .register = src_ra.@"16b"() })
-                    else
-                        unreachable,
-                });
+                try part_vi.emitVectorPart(isel, dst_ra, src_ra, start_offset);
                 const dst_live_vi = isel.live_registers.getPtr(dst_ra);
                 assert(dst_live_vi.* == part_vi);
                 dst_live_vi.* = switch (expected_live_registers.get(dst_ra)) {
@@ -1382,8 +1462,61 @@ pub const Index = enum(u32) {
         }
     }
 
+    /// Emits the move into `dst_ra`, of either class, of the part `vi` at
+    /// `offset` of the value in the vector register `src_ra`.
+    fn emitVectorPart(vi: Value.Index, isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias, offset: u64) !void {
+        try isel.emit(switch (vi.size(isel)) {
+            else => unreachable,
+            1 => if (dst_ra.isVector())
+                .dup(dst_ra.b(), src_ra.@"b[]"(@intCast(offset)))
+            else switch (vi.signedness(isel)) {
+                .unsigned => .umov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
+                .signed => .smov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
+            },
+            2 => if (dst_ra.isVector())
+                .dup(dst_ra.h(), src_ra.@"h[]"(@intCast(offset / 2)))
+            else switch (vi.signedness(isel)) {
+                .unsigned => .umov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
+                .signed => .smov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
+            },
+            4 => if (dst_ra.isVector())
+                .dup(dst_ra.s(), src_ra.@"s[]"(@intCast(offset / 4)))
+            else
+                .umov(dst_ra.w(), src_ra.@"s[]"(@intCast(offset / 4))),
+            8 => if (dst_ra.isVector())
+                .dup(dst_ra.d(), src_ra.@"d[]"(@intCast(offset / 8)))
+            else
+                .umov(dst_ra.x(), src_ra.@"d[]"(@intCast(offset / 8))),
+            16 => if (dst_ra.isVector())
+                .orr(dst_ra.@"16b"(), src_ra.@"16b"(), .{ .register = src_ra.@"16b"() })
+            else
+                unreachable,
+        });
+    }
+
+    /// Whether `Materialize.finish` produces this value where it is
+    /// called, rather than making it live in the register back to its
+    /// definition.
+    pub fn isMaterializedAt(initial_vi: Value.Index, isel: *Select) bool {
+        var vi = initial_vi;
+        while (true) {
+            if (vi.register(isel) != null) return true;
+            switch (vi.parent(isel)) {
+                .unallocated => return false,
+                .value => |parent_vi| vi = parent_vi,
+                .stack_slot, .address, .constant, .stack_address => return true,
+            }
+        }
+    }
+
     pub fn liveOut(vi: Value.Index, isel: *Select, ra: Register.Alias) !void {
         return Value.Materialize.liveOut(.{ .vi = vi, .ra = ra }, isel);
+    }
+
+    /// `liveOut` of the value that a store to the promoted local in `ra`
+    /// defines there.
+    pub fn liveOutToPromotedLocal(vi: Value.Index, isel: *Select, ra: Register.Alias) !void {
+        return Value.Materialize.liveOut(.{ .vi = vi, .ra = ra, .defines_promoted_local = true }, isel);
     }
 
     pub fn allocStackSlot(vi: Value.Index, isel: *Select) Value.Indirect {
@@ -2035,6 +2168,10 @@ pub const FieldPartIterator = struct {
 pub const Materialize = struct {
     vi: Value.Index,
     ra: Register.Alias,
+    /// `ra` is a promoted local's register and `vi` the value that a
+    /// store to the local defines there (`storeToPromotedLocal`), which
+    /// besides the local's own loads is the only value that may live in it.
+    defines_promoted_local: bool = false,
 
     pub fn emitUndefined(mat: Value.Materialize, isel: *Select, size: u64) !void {
         try isel.emit(if (mat.ra.isVector()) .movi(switch (size) {
@@ -2072,6 +2209,19 @@ pub const Materialize = struct {
         free: while (true) {
             if (vi.get(isel).flags.is_padding) break :free try mat.emitUndefined(isel, size);
             if (vi.register(isel)) |ra| {
+                // This is a part of the value in `ra`, in a register of either
+                // class: the float payload of an optional returned in a
+                // general register is itself used in a vector register.
+                if (ra != mat.ra and vi != mat.vi) {
+                    if (ra.isVector()) break :free try mat.vi.emitVectorPart(isel, mat.ra, ra, offset);
+                    if (mat.ra.isVector()) {
+                        if (offset == 0 and size <= 4)
+                            break :free try isel.emit(.fmov(mat.ra.s(), .{ .register = ra.w() }));
+                        // `mat.ra` is the only register that is sure to be free.
+                        if (offset != 0) try isel.emit(.ushr(mat.ra.@"2d"(), mat.ra.@"2d"(), @intCast(8 * offset)));
+                        break :free try isel.emit(.fmov(mat.ra.d(), .{ .register = ra.x() }));
+                    }
+                }
                 if (ra != mat.ra) break :free try isel.emit(if (vi == mat.vi) if (mat.ra.isVector()) switch (size) {
                     else => unreachable,
                     1 => if (ra.isVector())
@@ -2137,6 +2287,37 @@ pub const Materialize = struct {
             offset += vi.get(isel).offset_from_parent;
             switch (vi.parent(isel)) {
                 .unallocated => {
+                    // A value with a register of its own lives only there.
+                    if (mat.vi.pin(isel)) |pin_ra| if (pin_ra != mat.ra) {
+                        const pin_live_vi = isel.live_registers.getPtr(pin_ra);
+                        try isel.pinnedMove(mat.ra, pin_ra, size);
+                        live_vi.* = .free;
+                        switch (pin_live_vi.*) {
+                            _ => return isel.promotionBug("pinned register {t} is not free", .{pin_ra}),
+                            // Another operand that is this value holds the
+                            // register and makes the value live there.
+                            .allocating => {},
+                            .free => {
+                                mat.vi.get(isel).location_payload.small.register = pin_ra;
+                                pin_live_vi.* = mat.vi;
+                            },
+                        }
+                        return;
+                    };
+                    // A value defined later in a promoted local's register
+                    // would hide the local from here back to its definition.
+                    // Only the local's own loads, and the value a store
+                    // defines right before it, may live there.
+                    if (isel.promotion.pinned.contains(mat.ra) and mat.vi.hint(isel) != mat.ra and
+                        mat.vi.pin(isel) != mat.ra and !mat.defines_promoted_local)
+                    {
+                        const ra = if (mat.vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
+                        try isel.pinnedMove(mat.ra, ra, size);
+                        live_vi.* = .free;
+                        mat.vi.get(isel).location_payload.small.register = ra;
+                        isel.live_registers.set(ra, mat.vi);
+                        return;
+                    }
                     // A float or vector value of its own (not a part of
                     // another value) is defined in a vector register (the
                     // float field of a struct passed in general
