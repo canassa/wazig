@@ -55,6 +55,7 @@ jobs:
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
             --prefix "$RUNNER_TEMP/stage3" \
+            --maxrss 16000000000 \
             -Denable-llvm=false \
             -Duse-llvm=true \
             -Doptimize=ReleaseFast \
