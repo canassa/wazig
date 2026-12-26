@@ -5660,8 +5660,8 @@ fn selectAddSub(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
             const rhs_reg = rhs_mat.ra.vector(arrangement);
             try isel.emit(switch (air_tag) {
                 else => unreachable,
-                .add, .add_wrap => .add(res_reg, lhs_reg, .{ .register = rhs_reg }),
-                .sub, .sub_wrap => .sub(res_reg, lhs_reg, .{ .register = rhs_reg }),
+                .add, .add_optimized, .add_wrap => .add(res_reg, lhs_reg, .{ .register = rhs_reg }),
+                .sub, .sub_optimized, .sub_wrap => .sub(res_reg, lhs_reg, .{ .register = rhs_reg }),
             });
             try rhs_mat.finish(isel);
             try lhs_mat.finish(isel);
