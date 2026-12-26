@@ -807,16 +807,34 @@ pub fn eql(comptime T: type, a: []const T, b: []const T) bool {
 
     if (a.len != b.len) return false;
     if (a.len == 0) return true;
-    if (@typeInfo(T) != .float and a.ptr == b.ptr) return true;
+    // A slice equals itself unless an element can be NaN, which floats and the arrays, structs and
+    // vectors that contain them can. Not a function call, which would count against the comptime
+    // branch quota of callers.
+    switch (@typeInfo(T)) {
+        .float, .array, .@"struct", .vector => {},
+        else => if (a.ptr == b.ptr) return true,
+    }
 
     for (a, b) |a_elem, b_elem| {
-        if (a_elem != b_elem) return false;
+        // `!=` rejects arrays and structs and gives a vector for vectors; compare those by parts.
+        switch (@typeInfo(T)) {
+            .array, .@"struct", .vector => if (!std.meta.eql(a_elem, b_elem)) return false,
+            else => if (a_elem != b_elem) return false,
+        }
     }
     return true;
 }
 
 test eql {
     try testing.expect(eql(u8, "abcd", "abcd"));
+
+    // A slice that contains NaN is not equal to itself, also when the NaN is inside an element.
+    const P = struct { x: f32 };
+    const nans = [_]P{.{ .x = std.math.nan(f32) }};
+    try testing.expect(!eql(P, &nans, &nans));
+    try testing.expectEqual(0, findDiff(P, &nans, &nans));
+    const arrays = [_][1]f32{.{std.math.nan(f32)}};
+    try testing.expect(!eql([1]f32, &arrays, &arrays));
     try testing.expect(!eql(u8, "abcdef", "abZdef"));
     try testing.expect(!eql(u8, "abcdefg", "abcdef"));
 
@@ -837,6 +855,26 @@ test eql {
     try testing.expect(!eql(f64, &x, &x));
 }
 
+test "eql and findDiff with array elements" {
+    var a: [2][2]u32 = .{ .{ 1, 2 }, .{ 3, 4 } };
+    var b: [2][2]u32 = .{ .{ 1, 2 }, .{ 3, 4 } };
+    _ = .{ &a, &b };
+    try testing.expect(eql([2]u32, &a, &b));
+    try testing.expectEqual(null, findDiff([2]u32, &a, &b));
+    b[1][0] = 5;
+    try testing.expect(!eql([2]u32, &a, &b));
+    try testing.expectEqual(1, findDiff([2]u32, &a, &b));
+
+    const S = struct { x: u32, y: u16 };
+    var c: [2]S = .{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } };
+    var d: [2]S = .{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } };
+    _ = .{ &c, &d };
+    try testing.expect(eql(S, &c, &d));
+    d[1].y = 5;
+    try testing.expect(!eql(S, &c, &d));
+    try testing.expectEqual(1, findDiff(S, &c, &d));
+}
+
 /// std.mem.eql heavily optimized for slices of bytes.
 fn eqlBytes(a: []const u8, b: []const u8) bool {
     comptime assert(use_vectors_for_comparison);
@@ -850,8 +888,8 @@ fn eqlBytes(a: []const u8, b: []const u8) bool {
             return x == 0;
         }
         var x: u32 = 0;
-        for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
-            x |= @as(u32, @bitCast(a[n..][0..4].*)) ^ @as(u32, @bitCast(b[n..][0..4].*));
+        inline for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
+            x |= @as(*align(1) const u32, @ptrCast(a[n..][0..4])).* ^ @as(*align(1) const u32, @ptrCast(b[n..][0..4])).*;
         }
         return x == 0;
     }
@@ -905,11 +943,15 @@ pub const indexOfDiff = findDiff;
 /// Returns null if the slices are equal.
 pub fn findDiff(comptime T: type, a: []const T, b: []const T) ?usize {
     const shorter = @min(a.len, b.len);
-    if (@typeInfo(T) != .float and a.ptr == b.ptr) {
-        return if (a.len == b.len) null else shorter;
+    switch (@typeInfo(T)) {
+        .float, .array, .@"struct", .vector => {},
+        else => if (a.ptr == b.ptr) return if (a.len == b.len) null else shorter,
     }
     for (a[0..shorter], b[0..shorter], 0..) |a_elem, b_elem, i| {
-        if (a_elem != b_elem) return i;
+        switch (@typeInfo(T)) {
+            .array, .@"struct", .vector => if (!std.meta.eql(a_elem, b_elem)) return i,
+            else => if (a_elem != b_elem) return i,
+        }
     }
     return if (a.len == b.len) null else shorter;
 }
@@ -1499,7 +1541,7 @@ pub fn findLastLinear(comptime T: type, haystack: []const T, needle: []const T) 
     if (needle.len > haystack.len) return null;
     var i: usize = haystack.len - needle.len;
     while (true) : (i -= 1) {
-        if (mem.eql(T, haystack[i..][0..needle.len], needle)) return i;
+        if (mayStartWith(T, haystack[i..], needle) and mem.eql(T, haystack[i..][0..needle.len], needle)) return i;
         if (i == 0) return null;
     }
 }
@@ -1513,9 +1555,40 @@ pub fn findPosLinear(comptime T: type, haystack: []const T, start_index: usize, 
     var i: usize = start_index;
     const end = haystack.len - needle.len;
     while (i <= end) : (i += 1) {
-        if (eql(T, haystack[i..][0..needle.len], needle)) return i;
+        if (mayStartWith(T, haystack[i..], needle) and eql(T, haystack[i..][0..needle.len], needle)) return i;
     }
     return null;
+}
+
+/// Compares the first element, which rules out most places of a search without a call of `eql`.
+/// `haystack` has at least the length of `needle`.
+inline fn mayStartWith(comptime T: type, haystack: []const T, needle: []const T) bool {
+    return switch (@typeInfo(T)) {
+        .array, .@"struct", .vector => true,
+        else => needle.len == 0 or haystack[0] == needle[0],
+    };
+}
+
+test "linear search with elements of every kind" {
+    const S = struct { a: u8, b: u32 };
+    const nan = std.math.nan(f32);
+    inline for (.{
+        .{ u8, [_]u8{ 1, 2, 1, 2, 3, 1 }, [_]u8{ 1, 2 }, 0, 2 },
+        .{ bool, [_]bool{ false, true, true, false }, [_]bool{true}, 1, 2 },
+        .{ f32, [_]f32{ 0.0, 1, -0.0, 1, 2 }, [_]f32{ -0.0, 1 }, 0, 2 },
+        .{ f32, [_]f32{ nan, 1 }, [_]f32{nan}, null, null },
+        .{ [2]u8, [_][2]u8{ .{ 1, 2 }, .{ 1, 3 }, .{ 1, 2 } }, [_][2]u8{.{ 1, 2 }}, 0, 2 },
+        .{ S, [_]S{ .{ .a = 1, .b = 2 }, .{ .a = 1, .b = 3 } }, [_]S{.{ .a = 1, .b = 3 }}, 1, 1 },
+        .{ @Vector(2, u8), [_]@Vector(2, u8){ .{ 1, 2 }, .{ 1, 3 }, .{ 1, 2 } }, [_]@Vector(2, u8){.{ 1, 2 }}, 0, 2 },
+    }) |case| {
+        const T, const haystack, const needle, const first, const last = case;
+        try testing.expectEqual(first, findPosLinear(T, &haystack, 0, &needle));
+        try testing.expectEqual(last, findLastLinear(T, &haystack, &needle));
+        try testing.expectEqual(0, findPosLinear(T, &haystack, 0, &.{}));
+        try testing.expectEqual(haystack.len, findLastLinear(T, &haystack, &.{}));
+        try testing.expectEqual(null, findPosLinear(T, needle[0..0], 0, &needle));
+        try testing.expectEqual(null, findLastLinear(T, needle[0..0], &needle));
+    }
 }
 
 test findPosLinear {
