@@ -1193,11 +1193,9 @@ pub const indexOfSentinel = findSentinel;
 /// Returns the index of the sentinel value in a sentinel-terminated pointer.
 /// Linear search through memory until the sentinel is found.
 pub fn findSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T) usize {
-    var i: usize = 0;
-    while (p[i] != sentinel) {
-        i += 1;
-    }
-    return i;
+    var r = p;
+    while (r[0] != sentinel) : (r += 1) {}
+    return r - p;
 }
 
 test "findSentinel vector paths" {
@@ -3936,25 +3934,30 @@ pub fn swap(comptime T: type, noalias a: *T, noalias b: *T) void {
         const tmp = a.*;
         a.* = b.*;
         b.* = tmp;
-    } else {
-        // Swapping in streaming nature from start to end instead of swapping
-        // everything in one step allows easier optimizations and less stack usage.
-        const Chunk = if (@alignOf(T) >= @alignOf(usize) and @sizeOf(T) % @sizeOf(usize) == 0)
-            usize
-        else if (@alignOf(T) >= @alignOf(u32) and @sizeOf(T) % @sizeOf(u32) == 0)
-            u32
-        else if (@alignOf(T) >= @alignOf(u16) and @sizeOf(T) % @sizeOf(u16) == 0)
-            u16
-        else
-            u8;
-        const num_chunks = @sizeOf(T) / @sizeOf(Chunk);
-        const a_chunks: *[num_chunks]Chunk = @ptrCast(a);
-        const b_chunks: *[num_chunks]Chunk = @ptrCast(b);
-        for (a_chunks, b_chunks) |*a_chunk, *b_chunk| {
-            const tmp = a_chunk.*;
-            a_chunk.* = b_chunk.*;
-            b_chunk.* = tmp;
+
+        return;
+    }
+
+    const a_bytes = asBytes(a);
+    const b_bytes = asBytes(b);
+
+    comptime var copy_size = if (math.isPowerOfTwo(@sizeOf(usize))) @sizeOf(usize) else 1;
+    comptime var remaining = @sizeOf(T);
+    inline while (remaining > 0) {
+        const n = remaining / copy_size;
+        const Chunk = *align(@min(@alignOf(T), copy_size)) [copy_size]u8;
+        for (0..n) |i| {
+            const at = @sizeOf(T) - remaining + i * copy_size;
+            const ab: Chunk = @alignCast(a_bytes[at..][0..copy_size]);
+            const bb: Chunk = @alignCast(b_bytes[at..][0..copy_size]);
+
+            const tmp = ab.*;
+            ab.* = bb.*;
+            bb.* = tmp;
         }
+
+        remaining -= n * copy_size;
+        copy_size /= 2;
     }
 }
 

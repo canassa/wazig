@@ -38,6 +38,26 @@ test "module level assembly" {
     }
 }
 
+test "discarded volatile asm register output" {
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+
+    const X = extern struct { x: u64 };
+    const obj = X{ .x = 1 };
+    _ = asm volatile ("movq %[obj], %[ret]"
+        : [ret] "={rbx}" (-> u64),
+        : [obj] "{rcx}" (obj),
+    );
+    _ = asm volatile ("movq %[obj], %[ret]"
+        : [ret] "=r" (-> u64),
+        : [obj] "{rcx}" (obj),
+    );
+    const result = asm volatile ("movq %[obj], %[ret]"
+        : [ret] "={rbx}" (-> u64),
+        : [obj] "{rcx}" (obj),
+    );
+    try expectEqual(@as(u64, 1), result);
+}
+
 test "output constraint modifiers" {
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
@@ -160,6 +180,19 @@ test "rw constraint (x86_64)" {
     try expectEqual(@as(i32, 18), res);
 }
 
+test "float equality as register input (x86_64)" {
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
+
+    var x: f32 = 2.0;
+    _ = &x;
+    const eq = asm ("movb %[in], %[out]"
+        : [out] "=r" (-> u8),
+        : [in] "r" (x == 1.0),
+    );
+    try expectEqual(0, eq);
+}
+
 test "asm modifiers (AArch64)" {
     if (!builtin.target.cpu.arch.isAARCH64()) return error.SkipZigTest;
 
@@ -219,4 +252,40 @@ test "abi register aliases as clobbers (RISC-V)" {
     asm volatile ("" ::: .{ .t0 = true, .t1 = true, .t2 = true, .t3 = true, .t4 = true, .t5 = true, .t6 = true });
     asm volatile ("" ::: .{ .s0 = true, .fp = true, .s1 = true, .s2 = true, .s3 = true, .s4 = true, .s5 = true, .s6 = true, .s7 = true, .s8 = true, .s9 = true, .s10 = true, .s11 = true });
     asm volatile ("" ::: .{ .fa0 = true, .fa1 = true, .ft0 = true, .fs0 = true });
+}
+
+test "integer constants as sse register asm inputs" {
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime T: type, comptime value: T) !void {
+            const Abi = @Int(.unsigned, 8 * @sizeOf(T));
+            const Ext = @Int(@typeInfo(T).int.signedness, 8 * @sizeOf(T));
+            try expectEqual(@as(Abi, @bitCast(@as(Ext, value))), asm ("movaps %[in], %[out]"
+                : [out] "=x" (-> Abi),
+                : [in] "x" (value),
+            ));
+        }
+    };
+    try S.check(u1, 1);
+    try S.check(u8, 0);
+    try S.check(u8, 0x7f);
+    try S.check(u8, 0xff);
+    try S.check(i8, -1);
+    try S.check(i8, -2);
+    try S.check(u16, 0x1234);
+    try S.check(i16, -1);
+    try S.check(u24, std.math.maxInt(u24));
+    try S.check(i24, -1);
+    try S.check(u32, 5);
+    try S.check(u32, 0x80000000);
+    try S.check(u32, std.math.maxInt(u32));
+    try S.check(i32, -1);
+    try S.check(i32, std.math.minInt(i32));
+    try S.check(u48, std.math.maxInt(u48));
+    try S.check(u64, 0x80000000);
+    try S.check(u64, 0x123456789abcdef0);
+    try S.check(u64, std.math.maxInt(u64));
+    try S.check(i64, -1);
+    try S.check(i64, -2);
 }
