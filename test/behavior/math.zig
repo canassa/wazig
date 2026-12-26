@@ -2850,6 +2850,32 @@ test "integer multiplication in optimized float mode" {
     }
 }
 
+test "integer vector arithmetic in optimized float mode" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn arith(comptime V: type, a: V, b: V) [7]V {
+            @setFloatMode(.optimized);
+            @setRuntimeSafety(false);
+            return .{ a + b, a - b, a * b, @divTrunc(a, b), @divFloor(a, b), @rem(a, b), @mod(a, b) };
+        }
+    };
+    inline for (.{ u8, u16, u32, u64 }) |T| {
+        const V = @Vector(4, T);
+        const r = S.arith(V, .{ 9, 20, 7, 50 }, .{ 2, 5, 7, 3 });
+        try expect(@reduce(.And, r[0] == V{ 11, 25, 14, 53 }));
+        try expect(@reduce(.And, r[1] == V{ 7, 15, 0, 47 }));
+        try expect(@reduce(.And, r[2] == V{ 18, 100, 49, 150 }));
+        try expect(@reduce(.And, r[3] == V{ 4, 4, 1, 16 }));
+        try expect(@reduce(.And, r[4] == V{ 4, 4, 1, 16 }));
+        try expect(@reduce(.And, r[5] == V{ 1, 0, 0, 2 }));
+        try expect(@reduce(.And, r[6] == V{ 1, 0, 0, 2 }));
+    }
+}
+
 test "wide integer remainder, modulo and floor division" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
