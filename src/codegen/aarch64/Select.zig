@@ -5024,12 +5024,12 @@ fn selectAddSub(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag) !voi
         const ty = isel.air.typeOf(bin_op.lhs, ip);
         if (!ty.isRuntimeFloat()) try res_vi.addOrSubtract(isel, ty, try isel.use(bin_op.lhs), switch (air_tag) {
             else => unreachable,
-            .add, .add_safe, .add_wrap => .add,
-            .sub, .sub_safe, .sub_wrap => .sub,
+            .add, .add_safe, .add_optimized, .add_wrap => .add,
+            .sub, .sub_safe, .sub_optimized, .sub_wrap => .sub,
         }, try isel.use(bin_op.rhs), .{
             .overflow = switch (air_tag) {
                 else => unreachable,
-                .add, .sub => .@"unreachable",
+                .add, .add_optimized, .sub, .sub_optimized => .@"unreachable",
                 .add_safe, .sub_safe => .{ .panic = .integer_overflow },
                 .add_wrap, .sub_wrap => .wrap,
             },
