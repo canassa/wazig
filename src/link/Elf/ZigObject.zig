@@ -1013,7 +1013,11 @@ pub fn uavSymbol(
         assert(metadata.allocated);
         const sym = self.symbol(metadata.symbol_index);
         const existing_alignment = sym.atom(elf_file).?.alignment;
-        if (uav_alignment.order(existing_alignment).compare(.lte))
+        // A type layout may have changed since an earlier update. Everything which uses this UAV
+        // depends on the same layouts, so gets the new symbol.
+        const outdated = metadata.generation != zcu.generation and
+            zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav, metadata.generation);
+        if (!outdated and uav_alignment.order(existing_alignment).compare(.lte))
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
@@ -1051,6 +1055,7 @@ pub fn uavSymbol(
     try self.uavs.put(gpa, uav, .{
         .symbol_index = @backingInt(sym_index),
         .allocated = true,
+        .generation = zcu.generation,
     });
     return sym_index;
 }
@@ -2360,6 +2365,8 @@ const AvMetadata = struct {
     exports: std.ArrayList(Symbol.Index) = .empty,
     /// Set to true if the AV has been initialized and allocated.
     allocated: bool = false,
+    /// Only used for `Uav`s: the `Zcu.generation` in which it was generated.
+    generation: u32 = 0,
 };
 
 fn checkNavAllocated(pt: Zcu.PerThread, index: InternPool.Nav.Index, meta: AvMetadata) void {
