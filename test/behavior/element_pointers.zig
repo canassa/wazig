@@ -20,8 +20,8 @@ const Table = struct {
             table.bytes[i] = @intCast(i * 5);
             table.words[i] = @intCast(i * 1001);
             table.ints[i] = @intCast(i * 70001);
-            table.longs[i] = i * 0x1_0000_0001;
-            table.pairs[i] = .{ i, ~i };
+            table.longs[i] = @as(u64, i) * 0x1_0000_0001;
+            table.pairs[i] = .{ i, ~@as(u64, i) };
             table.odd[i] = .{ @intCast(i), @intCast(i + 1), @intCast(i + 2) };
         }
         for (&table.slices, 0..) |*slice, i| slice.* = "abcdefgh"[i..];
