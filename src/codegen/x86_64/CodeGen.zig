@@ -178647,9 +178647,6 @@ fn lowerSwitchBr(
         if (switch_br.else_body_len > 0) {
             const else_body = cases_it.elseBody();
 
-            const else_deaths = liveness.deaths.len - 1;
-            for (liveness.deaths[else_deaths]) |operand| try cg.processDeath(operand, .{});
-
             cg.performReloc(else_reloc);
             if (is_loop) {
                 const loop_switch_data = cg.loop_switches.getPtr(inst).?;
@@ -178660,6 +178657,11 @@ fn lowerSwitchBr(
             for (cg.mir_table.items[table_start..][0..table_len]) |*entry| if (entry.* == else_reloc_marker) {
                 entry.* = @intCast(cg.mir_instructions.len);
             };
+
+            // After the jumps are relocated here, as the deaths can free x87 registers with
+            // instructions.
+            const else_deaths = liveness.deaths.len - 1;
+            for (liveness.deaths[else_deaths]) |operand| try cg.processDeath(operand, .{});
 
             try cg.genBranch(else_body, switch_br.getElseHint());
             try cg.restoreState(state, &.{}, .{
@@ -178817,10 +178819,10 @@ fn lowerSwitchBr(
         const skip_case_reloc = try cg.asmJmpReloc(undefined);
         const state = try cg.saveState();
 
-        for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
-
-        // Relocate all success cases to the body we're about to generate.
+        // Relocate all success cases to the body we're about to generate. This comes before the
+        // deaths, which can free x87 registers with instructions that the case must run.
         for (relocs) |reloc| cg.performReloc(reloc);
+        for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
         try cg.genBranch(case.body, switch_br.getHint(case.idx));
         try cg.restoreState(state, &.{}, .{
             .emit_instructions = false,
