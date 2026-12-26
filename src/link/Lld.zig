@@ -178,12 +178,17 @@ const Wasm = struct {
     max_memory: ?u64,
     /// When defined, sets the start of the data section.
     global_base: ?u64,
+    /// When defined, sets the first function table index.
+    table_base: ?u64,
+    /// Maximum number of errors to report; 0 means no limit.
+    error_limit: ?u64,
     /// Set of *global* symbol names to export to the host environment.
     export_symbol_names: []const []const u8,
     /// When true, will allow undefined symbols
     import_symbols: bool,
     wit_path: ?[]const u8,
     wit_world: ?[]const u8,
+    component_types: []const []const u8,
     wasi_adapter_path: ?[]const u8,
     fn init(comp: *Compilation, options: link.File.OpenOptions) !Wasm {
         const target = &comp.root_mod.resolved_target.result;
@@ -212,10 +217,13 @@ const Wasm = struct {
             .initial_memory = options.initial_memory,
             .max_memory = options.max_memory,
             .global_base = options.global_base,
+            .table_base = options.table_base,
+            .error_limit = options.error_limit,
             .export_symbol_names = options.export_symbol_names,
             .import_symbols = options.import_symbols,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
+            .component_types = options.component_types,
             .wasi_adapter_path = options.wasi_adapter_path,
         };
     }
@@ -1719,11 +1727,18 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             null;
         defer if (wit_source) |s| gpa.free(s);
 
+        const component_types = try arena.alloc([]const u8, wasm.component_types.len);
+        for (component_types, wasm.component_types) |*source, path| {
+            source.* = readWitPathAlloc(io, arena, path) catch |err|
+                return diags.fail("failed to read WIT path '{s}': {s}", .{ path, @errorName(err) });
+        }
+
         var component_options: wasm_component.LinkComponentOptions = .{
             .exec_model = if (comp.config.output_mode == .Lib) .reactor else comp.config.wasi_exec_model,
             .wasi_version = if (target.os.tag == .wasip3) .p3 else .p2,
             .wit_source = wit_source,
             .wit_world = wasm.wit_world,
+            .component_types = component_types,
         };
 
         // Create an LLD command line and invoke it.
@@ -1809,6 +1824,14 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append("--stack-first");
         }
 
+        if (wasm.table_base) |table_base| {
+            try argv.append(try arena.print("--table-base={d}", .{table_base}));
+        }
+
+        if (wasm.error_limit) |error_limit| {
+            try argv.append(try arena.print("--error-limit={d}", .{error_limit}));
+        }
+
         // Users are allowed to specify which symbols they want to export to the wasm host.
         var exports_stack_pointer = false;
         for (wasm.export_symbol_names) |symbol_name| {
@@ -1834,7 +1857,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (comp.config.wasi_exec_model == .reactor) {
                 try argv.append("--export-if-defined=_initialize");
             }
-            if (wit_source != null or wasm.wit_world != null) {
+            if (wit_source != null or wasm.wit_world != null or component_types.len != 0) {
                 const symbols = wasm_component.worldExportSymbols(arena, component_options) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return diags.fail("failed to read the WIT world: {s}", .{@errorName(err)}),
@@ -1932,6 +1955,9 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         if (is_exe_or_dyn_lib) {
             if (comp.libcxxabi_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
             if (comp.libcxx_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
+            if (comp.config.link_libunwind) {
+                if (comp.libunwind_static_lib) |lib| try argv.append(try lib.full_object_path.toString(arena));
+            }
             if (comp.zigc_static_lib) |zigc| try argv.append(try zigc.full_object_path.toString(arena));
         }
 

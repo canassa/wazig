@@ -75,6 +75,7 @@ initial_memory: ?u64,
 max_memory: ?u64,
 wit_path: ?[]const u8 = null,
 wit_world: ?[]const u8 = null,
+component_types: []const []const u8 = &.{},
 wasi_adapter_path: ?[]const u8 = null,
 /// When true, will import the function table from the host environment.
 import_table: bool,
@@ -3618,6 +3619,10 @@ pub fn createEmpty(
     const target = &comp.root_mod.resolved_target.result;
     assert(target.ofmt == .wasm);
 
+    if (options.table_base != null) {
+        return comp.link_diags.fail("--table-base is only supported when linking with LLD", .{});
+    }
+
     const output_mode = comp.config.output_mode;
     const is_relocatable = output_mode == .Obj or (output_mode == .Lib and comp.config.link_mode == .static);
     const wasi_exec_model = comp.config.wasi_exec_model;
@@ -3647,6 +3652,7 @@ pub fn createEmpty(
         .string_table = .empty,
         .wit_path = options.wit_path,
         .wit_world = options.wit_world,
+        .component_types = options.component_types,
         .wasi_adapter_path = options.wasi_adapter_path,
 
         .string_bytes = .empty,

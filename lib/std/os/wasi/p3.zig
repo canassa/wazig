@@ -1867,7 +1867,10 @@ fn freeGuestSlice(ptr: [*]u8, len: usize) void {
 }
 
 fn freeGuestSliceAligned(ptr: [*]u8, len: usize, alignment: std.mem.Alignment) void {
-    if (comptime builtin.cpu.arch.isWasm() and (builtin.single_threaded or builtin.os.tag == .wasip3)) {
+    // With libc, `cabi_realloc` allocates from the libc heap.
+    if (comptime builtin.link_libc) {
+        if (len > 0) std.c.free(ptr);
+    } else if (comptime builtin.cpu.arch.isWasm() and (builtin.single_threaded or builtin.os.tag == .wasip3)) {
         if (len > 0) {
             std.heap.wasm_allocator.rawFree(ptr[0..len], alignment, @returnAddress());
         }
@@ -2146,6 +2149,8 @@ pub const SocketState = extern struct {
     state: SocketStateEnum = .unbound,
     nonblocking: bool = false,
     reuseaddr: bool = true,
+    /// WASI cannot turn off Nagle's algorithm; this only remembers the request.
+    nodelay: bool = false,
     closing: bool = false,
     rd_closed: bool = false,
     wr_closed: bool = false,
@@ -6773,6 +6778,7 @@ pub const SockOpt = enum {
     so_sndbuf,
     so_rcvtimeo_ns,
     so_sndtimeo_ns,
+    tcp_nodelay,
     tcp_keepidle_ns,
     tcp_keepintvl_ns,
     tcp_keepcnt,
@@ -6833,6 +6839,11 @@ pub fn sockGetOptU64(fd: wasi.fd_t, opt: SockOpt, out_val: *u64) wasi.errno_t {
         },
         .so_reuseaddr => {
             out_val.* = @intFromBool(sock.reuseaddr);
+            return .SUCCESS;
+        },
+        .tcp_nodelay => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            out_val.* = @intFromBool(sock.nodelay);
             return .SUCCESS;
         },
         .so_keepalive => {
@@ -6926,6 +6937,11 @@ pub fn sockSetOptU64(fd: wasi.fd_t, opt: SockOpt, val: u64) wasi.errno_t {
         .so_type, .so_domain, .so_protocol, .so_acceptconn, .so_error => return .NOPROTOOPT,
         .so_reuseaddr => {
             sock.reuseaddr = val != 0;
+            return .SUCCESS;
+        },
+        .tcp_nodelay => {
+            if (sock.kind != .tcp_socket) return .NOPROTOOPT;
+            sock.nodelay = val != 0;
             return .SUCCESS;
         },
         .so_keepalive => {

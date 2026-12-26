@@ -1460,6 +1460,7 @@ pub const CreateOptions = struct {
     thread_limit: usize,
     wit_path: ?[]const u8 = null,
     wit_world: ?[]const u8 = null,
+    component_types: []const []const u8 = &.{},
     wasi_adapter_path: ?[]const u8 = null,
     self_exe_path: ?[]const u8 = null,
 
@@ -1528,6 +1529,8 @@ pub const CreateOptions = struct {
     linker_initial_memory: ?u64 = null,
     linker_max_memory: ?u64 = null,
     linker_global_base: ?u64 = null,
+    linker_table_base: ?u64 = null,
+    linker_error_limit: ?u64 = null,
     linker_export_symbol_names: []const []const u8 = &.{},
     linker_print_gc_sections: bool = false,
     linker_print_icf_sections: bool = false,
@@ -2232,6 +2235,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .initial_memory = options.linker_initial_memory,
             .max_memory = options.linker_max_memory,
             .global_base = options.linker_global_base,
+            .table_base = options.linker_table_base,
+            .error_limit = options.linker_error_limit,
             .export_symbol_names = options.linker_export_symbol_names,
             .print_gc_sections = options.linker_print_gc_sections,
             .print_icf_sections = options.linker_print_icf_sections,
@@ -2249,6 +2254,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .version_script = options.version_script,
             .wit_path = options.wit_path,
             .wit_world = options.wit_world,
+            .component_types = options.component_types,
             .wasi_adapter_path = options.wasi_adapter_path,
             .allow_undefined_version = options.linker_allow_undefined_version,
             .enable_new_dtags = options.linker_enable_new_dtags,
@@ -3533,6 +3539,10 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     try man.addInputPathOptional(opts.version_script, .{});
     man.hash.addOptionalBytes(opts.wit_path);
     man.hash.addOptionalBytes(opts.wit_world);
+    man.hash.add(opts.component_types.len);
+    for (opts.component_types) |component_type| {
+        _ = try man.addInputPath(.initCwd(component_type), .{});
+    }
     try man.addInputPathOptional(if (opts.wasi_adapter_path) |p| .initCwd(p) else null, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);
@@ -3584,6 +3594,8 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.initial_memory);
     man.hash.addOptional(opts.max_memory);
     man.hash.addOptional(opts.global_base);
+    man.hash.addOptional(opts.table_base);
+    man.hash.addOptional(opts.error_limit);
     man.hash.addListOfBytes(opts.export_symbol_names);
     man.hash.add(opts.import_symbols);
     man.hash.add(opts.import_table);
@@ -6802,6 +6814,13 @@ pub fn addCCArgs(
             .assembly, .assembly_with_cpp => "-Wa,-mthumb",
             else => "-mthumb",
         });
+    }
+
+    if (target.cpu.arch.isWasm() and target.cpu.has(.wasm, .exception_handling)) {
+        // Use the standardized exnref encoding (try_table/throw_ref) instead of the legacy
+        // try/catch encoding, so that C/C++ code and the bundled libunwind/libc++abi agree, and
+        // match current runtimes. A later user-supplied `-mllvm -wasm-use-legacy-eh=true` wins.
+        try argv.appendSlice(&.{ "-mllvm", "-wasm-use-legacy-eh=false" });
     }
 
     if (target_util.llvmMachineAbi(target)) |mabi| {
