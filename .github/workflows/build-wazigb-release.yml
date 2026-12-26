@@ -45,7 +45,7 @@ jobs:
           echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
 
-      - name: Build stage3-host and Linux wazigb bundles (native backend, without LLVM)
+      - name: Build stage3-host and wazigb bundles (native backend, without LLVM)
         shell: bash
         run: |
           set -euxo pipefail
@@ -59,7 +59,7 @@ jobs:
             -Dno-langref \
             -Dversion-string="${ZIG_VERSION}"
 
-          for TARGET in x86_64-linux aarch64-linux; do
+          for TARGET in x86_64-linux aarch64-linux aarch64-macos; do
             ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
               --prefix "$RUNNER_TEMP/stage3-${TARGET}" \
               -Dtarget="${TARGET}" \
@@ -80,7 +80,7 @@ jobs:
           VERSION_STRING="${VERSION}"
           rm -rf dist
 
-          for TARGET in x86_64-linux aarch64-linux; do
+          for TARGET in x86_64-linux aarch64-linux aarch64-macos; do
             python3 scripts/package_native_bundle.py \
               --flavor wazigb \
               --target "${TARGET}" \
@@ -88,7 +88,8 @@ jobs:
               --stage-prefix "$RUNNER_TEMP/stage3-${TARGET}" \
               --out-dir dist
           done
-          ls -lh "dist/wazigb-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigb-aarch64-linux-${VERSION_STRING}.tar.zst"
+          ls -lh "dist/wazigb-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigb-aarch64-linux-${VERSION_STRING}.tar.zst" \
+            "dist/wazigb-aarch64-macos-${VERSION_STRING}.tar.zst"
 
           NATIVE_TARGET="${HOST_ARCH}-linux"
           if [ "${HOST_ARCH}" = "x86_64" ]; then

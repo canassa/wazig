@@ -22,7 +22,7 @@ VALID_FLAVORS = ("wazig", "wazigb")
 NOTICE_PATH = Path(__file__).resolve().parent.parent / "src/link/Wasm/component/NOTICE"
 
 FLAVOR_TARGETS: dict[str, tuple[str, ...]] = {
-    "wazigb": ("x86_64-linux", "aarch64-linux"),
+    "wazigb": ("x86_64-linux", "aarch64-linux", "aarch64-macos"),
     "wazig": (
         "x86_64-linux",
         "aarch64-linux",

@@ -125,16 +125,36 @@ jobs:
             --flavor "$FLAVOR" --version "$VERSION"
 
   # Separate from the matrix, so that a missing runner does not hide the other results.
+  # Tests both arm64 macOS archives, so that the release gate has one job to excuse.
   smoke-macos:
-    name: &smoke-macos-name Smoke wazig on aarch64-macos
-    needs: [candidate, wazig]
+    name: &smoke-macos-name Smoke wazig and wazigb on aarch64-macos
+    needs: [candidate, wazig, wazigb]
     runs-on: macos-15
     env:
-      FLAVOR: wazig
-      TARGET: aarch64-macos
-      ARTIFACT: wazig-aarch64-macos
       VERSION: ${{ needs.candidate.outputs.version }}
-    steps: *smoke-steps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wazig-aarch64-macos
+          path: archives
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wazigb-release-assets
+          path: archives
+
+      - name: Run the packaged archives
+        shell: bash
+        run: |
+          for flavor in wazig wazigb; do
+            python3 scripts/smoke_release.py archives/"${flavor}-aarch64-macos-${VERSION}".* \
+              --flavor "$flavor" --version "$VERSION"
+          done
 
   stage:
     needs: [candidate, wazig, wazigb, wazigi, smoke, smoke-macos]
@@ -179,6 +199,7 @@ jobs:
             "wazig-x86_64-macos-${VERSION}.tar.zst"
             "wazig-x86_64-windows-${VERSION}.zip"
             "wazigb-aarch64-linux-${VERSION}.tar.zst"
+            "wazigb-aarch64-macos-${VERSION}.tar.zst"
             "wazigb-x86_64-linux-${VERSION}.tar.zst"
             wazigi.tar.zst
             wazigi.tar.zst.ghr

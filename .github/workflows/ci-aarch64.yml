@@ -1,7 +1,7 @@
 name: aarch64 Backend CI
 
-# Builds the compiler without LLVM on arm64 Linux and macOS, and runs the behavior tests with the
-# self-hosted aarch64 backend.
+# Builds the compiler without LLVM on arm64 Linux and macOS, runs the behavior tests with the
+# self-hosted aarch64 backend, then has that backend build `wazigb` itself and tests the result.
 
 on:
   push:
@@ -75,3 +75,38 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+
+      - name: Build wazigb with the self-hosted backend
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build \
+            --prefix "$RUNNER_TEMP/wazigb" \
+            --maxrss 16000000000 \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=false \
+            -Duse-llvm=false \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="$VERSION"
+
+      - name: Test the self-hosted wazigb
+        run: |
+          zig="$RUNNER_TEMP/wazigb/zig"
+          "$zig" test --zig-lib-dir lib -fno-llvm test/behavior.zig
+          project="$RUNNER_TEMP/project"
+          mkdir -p "$project"
+          cd "$project"
+          export ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib"
+          "$zig" init
+          "$zig" build run
+          "$zig" build test
+          # `build` has to get skipped and failed tests from the test runner, too.
+          printf '%s\n' 'test "skipped" {' '    return error.SkipZigTest;' '}' 'test "fails" {' '    return error.Expected;' '}' >> src/main.zig
+          if "$zig" build test --summary all > summary.txt 2>&1; then
+            cat summary.txt
+            echo "::error::zig build test passed with a failing test"
+            exit 1
+          fi
+          cat summary.txt
+          grep -F '1 skipped, 1 failed' summary.txt
