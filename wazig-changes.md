@@ -16,6 +16,7 @@ This document catalogs the compiler, linker, standard library, and C library (`l
   - `wazigb build test` works on aarch64. The test runner talks to `build` in the same way as on x86_64.
   - Programs that `wazigb` builds for arm64 macOS work.
 - **Inlining:** the self-hosted x86_64 and aarch64 backends inline small functions in release builds, and on x86_64 also in Debug builds. Pass `-fno-auto-inline`, or set `auto_inline = false` on a `Compile` step, to turn it off. It does not change WebAssembly output.
+- **Incremental builds on macOS:** `zig build --watch -fincremental` works. It uses the self-hosted backend and wazig's Mach-O linker, and reports combinations that it does not support, such as LLVM, instead of crashing.
 - **Self-hosted x86_64 backend:** zorg's code generation improvements and fixes.
 - **WebAssembly:** these compiled incorrectly or crashed the compiler with the self-hosted backend:
   - `@memset` of a 1-byte struct passed by value.
@@ -402,14 +403,16 @@ Fixes HTTPS over HTTP `CONNECT` proxy tunnels and `/etc/resolv.conf` parsing for
 
 ## 8. Port of canassa/zorg
 
-[canassa/zorg](https://github.com/canassa/zorg) is another fork of Zig 0.17.1. Its commits up to [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd) are cherry-picked with `git cherry-pick -x`, keeping their authors, except for its name, release, Nix and Homebrew changes. Start the next sync from that commit.
+[canassa/zorg](https://github.com/canassa/zorg) is another fork of Zig 0.17.1. Its commits up to [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd), plus the changes on `fix/macho-sections` through [`301f33752e`](https://github.com/canassa/zorg/commit/301f33752e), are ported with `git cherry-pick -x`, keeping their authors, except for its name, release, Nix and Homebrew changes. The branch's [`2e0a312b61`](https://github.com/canassa/zorg/commit/2e0a312b61) was already present as wazig's equivalent [`1755e9f632`](https://github.com/wazig-dev/wazig/commit/1755e9f632), so it was not duplicated.
+
+zorg's `stable/17` also starts at [`02c3f8a8fd`](https://github.com/canassa/zorg/commit/02c3f8a8fd), and its [`3b08bbcb1b`](https://github.com/canassa/zorg/commit/3b08bbcb1b) is the same fix as `fix/macho-sections`'s `2e0a312b61` and wazig's `1755e9f632`. The next sync of `stable/17` therefore still starts at `02c3f8a8fd` and skips that equivalent commit.
 
 ### Key Changes
 - **Upstream fixes:** fixes from upstream Zig `master` that zorg picked, to Sema, `std.math.big.int`, `std.Io`, and the self-hosted x86_64 backend. Where wazig had fixed the same bug, the upstream fix is used and wazig's tests are kept.
 - **Self-hosted `aarch64` (`src/codegen/aarch64/`):** zorg's backend replaces wazig's ([§6](#6-self-hosted-x86_64-and-aarch64-backends)). Enum tag names are laid out as in upstream, which it expects. It self-hosts the compiler on aarch64-linux and aarch64-macos.
 - **Inliner (`src/Air/Inline.zig`):** inlines calls at the AIR level for the self-hosted x86_64 and aarch64 backends, with `-f[no-]auto-inline` and `Compile.auto_inline`. It is not used for WebAssembly, which keeps its own MIR inliner.
 - **Self-hosted `x86_64`:** zorg's optimizations and fixes, on top of wazig's.
-- **Linker and incremental compilation:** Mach-O, DWARF, and incremental fixes.
+- **Linker and incremental compilation:** Mach-O, DWARF, and incremental fixes, including reliable repeated Mach-O links and incremental tests on aarch64-macos.
 - **Standard library:** faster `std.mem.eql` and linear searches.
 - **Test runner:** the aarch64 backend uses the full test runner, so `zig build test` works with it (`lib/compiler/test_runner.zig`, `lib/std/Build.zig`).
 - **CI:** `ci-aarch64.yml` runs the behavior tests with the aarch64 backend on arm64 Linux, and builds the behavior tests and `wazigb` for aarch64-macos there too. Pull requests need no macOS runner, which GitHub often cannot provide. The tests run natively on macOS after a push to `main`, or when the workflow is started by hand.
