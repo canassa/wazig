@@ -338,12 +338,8 @@ test "saturating shift-left" {
             try testSatShl(i8, 1, u8, 2, 4);
             try testSatShl(i8, 127, u8, 1, 127);
             try testSatShl(i8, -128, u8, 1, -128);
-            // TODO: remove this check once #9668 is completed
-            if (!builtin.cpu.arch.isWasm()) {
-                // skip testing ints > 64 bits on wasm due to miscompilation / wasmtime ci error
-                try testSatShl(i128, maxInt(i128), u128, 64, maxInt(i128));
-                try testSatShl(u128, maxInt(u128), u128, 64, maxInt(u128));
-            }
+            try testSatShl(i128, maxInt(i128), u128, 64, maxInt(i128));
+            try testSatShl(u128, maxInt(u128), u128, 64, maxInt(u128));
             try testSatShl(u8, 1, u8, 2, 4);
             try testSatShl(u8, 255, u8, 1, 255);
             try testSatShl(i8, -3, u4, 8, minInt(i8));
@@ -366,7 +362,6 @@ test "saturating shift-left" {
 test "saturating shift-left large rhs" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
 
     {
         var lhs: u8 = undefined;
@@ -376,6 +371,54 @@ test "saturating shift-left large rhs" {
         rt_rhs = ct_rhs;
         try expect(lhs <<| ct_rhs == maxInt(u8));
         try expect(lhs <<| rt_rhs == maxInt(u8));
+    }
+}
+
+test "saturating shift-left by the number of bits or more" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    inline for (.{ u8, i8, u31, u32, i32, u63, u64, i64, u100, u128, i128 }) |T| {
+        const bits = @bitSizeOf(T);
+        const is_signed = @typeInfo(T).int.signedness == .signed;
+        inline for (.{ u8, u32, usize, u64, u128 }) |Amount| {
+            if (Amount == u128 and builtin.zig_backend == .stage2_c) continue; // TODO
+            inline for ([_]comptime_int{ if (is_signed) bits - 1 else bits, bits, bits + 1, 2 * bits, 255 }) |amount| {
+                if (amount > 255) continue;
+                try testSatShl(T, 0, Amount, amount, 0);
+                try testSatShl(T, 1, Amount, amount, maxInt(T));
+                if (is_signed) try testSatShl(T, -2, Amount, amount, minInt(T));
+            }
+            try testSatShl(T, 1, Amount, bits - 2, 1 << (bits - 2));
+            try testSatShl(T, 1, Amount, 0, 1);
+        }
+    }
+}
+
+test "saturating shift-left of the first values that do not fit by a constant" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn shl(comptime T: type, comptime amount: u8, x: T) T {
+            return x <<| amount;
+        }
+    };
+    inline for (.{ i8, i32, i33, i50, i64 }) |T| {
+        inline for (.{ 1, 2, 4, 17, 18, 31, 32, 33, @bitSizeOf(T) - 1 }) |amount| {
+            if (amount >= @bitSizeOf(T)) continue;
+            const max: T = maxInt(T) >> amount;
+            const min: T = minInt(T) >> amount;
+            try expect(S.shl(T, amount, max) == max << amount);
+            try expect(S.shl(T, amount, max + 1) == maxInt(T));
+            try expect(S.shl(T, amount, min + 1) == (min + 1) << amount);
+            try expect(S.shl(T, amount, min) == minInt(T));
+            try expect(S.shl(T, amount, min - 1) == minInt(T));
+        }
     }
 }
 
