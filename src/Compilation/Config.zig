@@ -353,7 +353,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         if (options.use_llvm) |x| {
-            if (x and options.incremental and options.have_zcu and target.ofmt == .macho)
+            if (x and options.emit_bin and options.incremental and options.have_zcu and target.ofmt == .macho)
                 return error.IncrementalMachOWithLlvm;
             break :b x;
         }
@@ -365,7 +365,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         // Updates of a Mach-O file need our own backend: the linker for it cannot take a new object
         // file from LLVM on every update, and LLD does not support Mach-O.
-        if (options.incremental and options.have_zcu and target.ofmt == .macho) break :b false;
+        if (options.emit_bin and options.incremental and options.have_zcu and target.ofmt == .macho)
+            break :b false;
 
         // Prefer LLVM for release builds.
         if (root_optimize_mode != .debug) break :b true;
