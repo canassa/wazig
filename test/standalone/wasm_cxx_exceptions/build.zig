@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const main_output = "caught: boom\nrethrown: 42\nvariant: std::get: wrong alternative for variant\n";
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
@@ -79,13 +81,13 @@ pub fn build(b: *std.Build) void {
             const exe = addExecutable(b, target, optimize, b.fmt("eh-{t}-{t}", .{ os_tag, lto }));
             exe.lto = lto;
             link_step.dependOn(&exe.step);
-            addRun(b, run_step, exe, os_tag, "caught: boom\nrethrown: 42\n");
+            addRun(b, run_step, exe, os_tag, main_output);
         }
 
         const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
         no_lld.use_lld = false;
         link_step.dependOn(&no_lld.step);
-        addRun(b, run_step, no_lld, os_tag, "caught: boom\nrethrown: 42\n");
+        addRun(b, run_step, no_lld, os_tag, main_output);
 
         const archive = b.addLibrary(.{
             .linkage = .static,
@@ -104,7 +106,7 @@ pub fn build(b: *std.Build) void {
         archive_exe.root_module.export_symbol_names = &.{"__cpp_exception"};
         archive_exe.root_module.linkLibrary(archive);
         link_step.dependOn(&archive_exe.step);
-        addRun(b, run_step, archive_exe, os_tag, "caught: boom\nrethrown: 42\n");
+        addRun(b, run_step, archive_exe, os_tag, main_output);
 
         const bitcode = b.addObject(.{
             .name = b.fmt("eh-bitcode-{t}", .{os_tag}),
@@ -189,7 +191,7 @@ pub fn build(b: *std.Build) void {
     const auto_feature_wasm = auto_feature.addOutputFileArg("auto-feature.wasm");
     const run_auto_feature = b.addSystemCommand(&.{ "wasmtime", "run" });
     run_auto_feature.addFileArg(auto_feature_wasm);
-    run_auto_feature.expectStdOutEqual("caught: boom\nrethrown: 42\n");
+    run_auto_feature.expectStdOutEqual(main_output);
     run_step.dependOn(&run_auto_feature.step);
 
     const explicitly_disabled = b.addSystemCommand(&.{
@@ -397,7 +399,7 @@ pub fn build(b: *std.Build) void {
     const unused_archive = addExecutable(b, target_with_exceptions, optimize, "unused-ordinary-exceptions-archive");
     unused_archive.root_module.linkLibrary(ordinary_archive);
     link_step.dependOn(&unused_archive.step);
-    addRun(b, run_step, unused_archive, .wasip2, "caught: boom\nrethrown: 42\n");
+    addRun(b, run_step, unused_archive, .wasip2, main_output);
 
     const incompatible_archive = b.addExecutable(.{
         .name = "ordinary-exceptions-archive-with-wasm-eh",

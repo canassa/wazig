@@ -93,6 +93,13 @@ pub fn main() void {
     std.debug.print("wasm c={d}\\n", .{c_twice(21)});
 }
 """
+WASM_CXX_ZIG = """\
+const std = @import("std");
+extern fn cxx_sum(x: c_int) c_int;
+pub fn main() void {
+    std.debug.print("wasm c++={d}\\n", .{cxx_sum(4)});
+}
+"""
 # A world with a function of its own and one in an interface.
 COMPONENT_WIT = """\
 package example:math@0.1.0;
@@ -142,19 +149,42 @@ MIXED_C = """\
 #include <stdlib.h>
 int c_twice(int x) { return abs(-x) * 2; }
 """
+CXX11_VECTOR = """\
+#include <vector>
+extern "C" int cxx11_vector() {
+    std::vector<int> values(3, 14);
+    return values[0];
+}
+"""
 MIXED_CXX = """\
+#include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
+#ifdef __wasi__
+static_assert(std::is_same_v<std::string, std::__2::string>);
+#else
+static_assert(std::is_same_v<std::string, std::__1::string>);
+#endif
 extern "C" int cxx_sum(int x) {
     std::vector<int> values(x);
     std::iota(values.begin(), values.end(), 1);
+#ifdef __wasi__
+    static_assert(sizeof(values) == 3 * sizeof(std::uintptr_t));
+    std::uintptr_t layout[3];
+    std::memcpy(layout, &values, sizeof(layout));
+    if (layout[1] != values.size() || layout[2] != values.capacity()) return -1;
+    return std::accumulate(values.begin(), values.end(), 0);
+#else
     try {
         throw std::runtime_error(std::to_string(std::accumulate(values.begin(), values.end(), 0)));
     } catch (const std::exception &err) {
         return std::stoi(err.what());
     }
+#endif
 }
 """
 P3_TLS_DEFS_C = """\
@@ -318,6 +348,8 @@ class Smoke:
         (self.work / "mixed.zig").write_text(MIXED_ZIG, encoding="utf-8")
         (self.work / "mixed.c").write_text(MIXED_C, encoding="utf-8")
         (self.work / "mixed.cpp").write_text(MIXED_CXX, encoding="utf-8")
+        (self.work / "cxx11.cpp").write_text(CXX11_VECTOR, encoding="utf-8")
+        self.run([*self.compiler, "c++", "-std=c++11", "-c", "cxx11.cpp", "-o", "cxx11.o"])
         exe = "mixed.exe" if os.name == "nt" else "mixed"
         for mode in ("Debug", "ReleaseFast"):
             self.run(
@@ -328,8 +360,27 @@ class Smoke:
 
         # `wasi` below covers the self-hosted backend. These use the defaults: LLVM and libc.
         (self.work / "wasm.zig").write_text(WASM_C_ZIG, encoding="utf-8")
+        (self.work / "wasm-cxx.zig").write_text(WASM_CXX_ZIG, encoding="utf-8")
         for target in WASI_TARGETS:
-            for sources, expected in ((["hello.zig"], "hello from zig"), (["wasm.zig", "mixed.c", "-lc"], "wasm c=42")):
+            self.run(
+                [
+                    *self.compiler,
+                    "c++",
+                    "-target",
+                    target,
+                    "-std=c++11",
+                    "-fno-exceptions",
+                    "-c",
+                    "cxx11.cpp",
+                    "-o",
+                    "cxx11.o",
+                ]
+            )
+            for sources, expected in (
+                (["hello.zig"], "hello from zig"),
+                (["wasm.zig", "mixed.c", "-lc"], "wasm c=42"),
+                (["wasm-cxx.zig", "-lc++", "-cflags", "-fno-exceptions", "--", "mixed.cpp"], "wasm c++=10"),
+            ):
                 self.run(
                     [*self.compiler, "build-exe", *sources, "-target", target, "-OReleaseSafe", "-femit-bin=default.wasm"]
                 )
