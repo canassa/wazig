@@ -4568,6 +4568,9 @@ fn createModule(
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
+            error.NewLinkerIncompatibleWithSelfHostedBackend => fatal("the new linker for '{t}' files does not support self-hosted backends yet", .{target.ofmt}),
+            error.IncrementalMachOWithLlvm => fatal("incremental compilation for macho targets does not support the LLVM backend", .{}),
+            error.IncrementalAarch64MachODynamicLibrary => fatal("incremental compilation for aarch64 Mach-O dynamic libraries is not supported", .{}),
         };
     }
 
