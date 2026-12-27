@@ -3488,6 +3488,9 @@ fn fileWriteFilePositional(
     if (offset != 0) return error.Unimplemented;
     if (limit != .unlimited) return error.Unimplemented;
     const size = file_reader.getSize() catch return error.Unimplemented;
+    // fcopyfile fails when the output is a pipe or a socket.
+    const out_stat = fileStat(ev, file) catch return error.Unimplemented;
+    if (out_stat.kind != .file) return error.Unimplemented;
     if (header.len != 0 or reader_buffered.len != 0) {
         const n = try fileWritePositional(
             ev,
@@ -3500,26 +3503,27 @@ fn fileWriteFilePositional(
         file_reader.interface.toss(n -| header.len);
         return n;
     }
-    while (true) {
-        const rc = c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true });
-        switch (c.errno(rc)) {
-            .SUCCESS => break,
-            .INTR => {},
-            .OPNOTSUPP => {
-                // Give calling code chance to observe before trying
-                // something else.
-                @atomicStore(UseFcopyfile, &ev.use_fcopyfile, .disabled, .monotonic);
-                return 0;
-            },
-            else => |e| {
-                assert(error.Unexpected == switch (e) {
-                    .NOMEM => return error.SystemResources,
-                    .INVAL => |err| errnoBug(err),
-                    else => |err| unexpectedErrno(err),
-                });
-                return 0;
-            },
-        }
+    const rc = c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true });
+    // After a failure, calling fcopyfile again would skip the part of the
+    // input that it has already read, so do not retry.
+    switch (c.errno(rc)) {
+        .SUCCESS => {},
+        // Ordinary reads and writes report these to the caller.
+        .INTR, .DQUOT, .FBIG, .IO, .NOMEM, .NOSPC => return error.Unimplemented,
+        .OPNOTSUPP => {
+            // Give calling code chance to observe before trying
+            // something else.
+            @atomicStore(UseFcopyfile, &ev.use_fcopyfile, .disabled, .monotonic);
+            return 0;
+        },
+        else => |e| {
+            assert(error.Unexpected == switch (e) {
+                .INVAL => |err| errnoBug(err),
+                else => |err| unexpectedErrno(err),
+            });
+            @atomicStore(UseFcopyfile, &ev.use_fcopyfile, .disabled, .monotonic);
+            return 0;
+        },
     }
     file_reader.pos = size;
     return size;

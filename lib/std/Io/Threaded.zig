@@ -11903,40 +11903,40 @@ fn fileWriteFilePositional(
             error.Canceled => |e| return e,
             else => break :fcf,
         };
+        // fcopyfile fails when the output is a pipe or a socket.
+        const out_stat = fileStat(t, file) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => break :fcf,
+        };
+        if (out_stat.kind != .file) break :fcf;
         if (header.len != 0 or reader_buffered.len != 0) {
             const n = try fileWritePositional(t, file, header, &.{limit.slice(reader_buffered)}, 1, offset);
             file_reader.interface.toss(n -| header.len);
             return n;
         }
         const syscall: Syscall = try .start();
-        while (true) {
-            const rc = std.c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true });
-            switch (posix.errno(rc)) {
-                .SUCCESS => {
-                    syscall.finish();
-                    break;
-                },
-                .INTR => {
-                    try syscall.checkCancel();
-                    continue;
-                },
-                .OPNOTSUPP => {
-                    // Give calling code chance to observe before trying
-                    // something else.
-                    syscall.finish();
-                    @atomicStore(UseFcopyfile, &t.use_fcopyfile, .disabled, .monotonic);
-                    return 0;
-                },
-                else => |e| {
-                    syscall.finish();
-                    assert(error.Unexpected == switch (e) {
-                        .NOMEM => return error.SystemResources,
-                        .INVAL => |err| errnoBug(err),
-                        else => |err| posix.unexpectedErrno(err),
-                    });
-                    return 0;
-                },
-            }
+        const errno = posix.errno(std.c.fcopyfile(in_fd, out_fd, null, .{ .DATA = true }));
+        syscall.finish();
+        // After a failure, calling fcopyfile again would skip the part of the
+        // input that it has already read, so do not retry.
+        switch (errno) {
+            .SUCCESS => {},
+            // Ordinary reads and writes report these to the caller.
+            .INTR, .DQUOT, .FBIG, .IO, .NOMEM, .NOSPC => return error.Unimplemented,
+            .OPNOTSUPP => {
+                // Give calling code chance to observe before trying
+                // something else.
+                @atomicStore(UseFcopyfile, &t.use_fcopyfile, .disabled, .monotonic);
+                return 0;
+            },
+            else => |e| {
+                assert(error.Unexpected == switch (e) {
+                    .INVAL => |err| errnoBug(err),
+                    else => |err| posix.unexpectedErrno(err),
+                });
+                @atomicStore(UseFcopyfile, &t.use_fcopyfile, .disabled, .monotonic);
+                return 0;
+            },
         }
         file_reader.pos = size;
         return size;

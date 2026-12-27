@@ -231,6 +231,77 @@ test "cancel blocked read from pipe" {
     try future.cancel(io);
 }
 
+test "send a whole file to a pipe" {
+    switch (builtin.target.os.tag) {
+        .windows, .wasi, .wasip2, .wasip3 => return error.SkipZigTest,
+        else => {},
+    }
+
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const contents = "file contents";
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "a", .data = contents });
+    const in = try tmp_dir.dir.openFile(io, "a", .{});
+    defer in.close(io);
+
+    const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_end: Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io);
+    {
+        const write_end: Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+        defer write_end.close(io);
+
+        var in_r = in.reader(io, &.{});
+        var out_buf: [4]u8 = undefined;
+        var out_w = write_end.writer(io, &out_buf);
+        try testing.expectEqual(contents.len, try out_w.interface.sendFileAll(&in_r, .unlimited));
+        try out_w.interface.flush();
+    }
+
+    var buf: [contents.len + 1]u8 = undefined;
+    var read_r = read_end.readerStreaming(io, &.{});
+    const n = try read_r.interface.readSliceShort(&buf);
+    try testing.expectEqualStrings(contents, buf[0..n]);
+}
+
+test "copyFile reports write errors" {
+    if (!builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    const posix = std.posix;
+
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = "a", .data = "file contents" });
+
+    // Make the copy fail after it has written a part of the file.
+    var old_action: posix.Sigaction = undefined;
+    posix.sigaction(.XFSZ, &.{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, &old_action);
+    defer posix.sigaction(.XFSZ, &old_action, null);
+    const old_limit = try posix.getrlimit(.FSIZE);
+    try posix.setrlimit(.FSIZE, .{ .cur = 5, .max = old_limit.max });
+    defer posix.setrlimit(.FSIZE, old_limit) catch {};
+
+    try testing.expectError(error.FileTooBig, tmp_dir.dir.copyFile("a", tmp_dir.dir, "b", io, .{}));
+}
+
 test "memory mapping fallback" {
     if (builtin.os.tag == .wasi and builtin.link_libc) {
         // https://github.com/ziglang/zig/issues/20747 (open fd does not have write permission)
