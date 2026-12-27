@@ -516,9 +516,9 @@ fn addThreadedRun(
     expected_stdout: ?[]const u8,
 ) void {
     const features = if (cpu_arch == .wasm64)
-        "component-model-memory64=y,component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y"
+        "component-model-memory64=y,component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y"
     else
-        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y,component-model-threading=y";
+        "component-model-async=y,component-model-more-async-builtins=y,component-model-threading=y";
     const run = b.addSystemCommand(&.{ "wasmtime", "run", "-W", features, "-S", "p3=y" });
     run.addArtifactArg(exe);
     if (expected_stdout) |stdout| run.expectStdOutEqual(stdout);

@@ -5,6 +5,17 @@ This document catalogs the compiler, linker, standard library, and C library (`l
 ## Unreleased
 
 - **C++ without exceptions on WASI:** direct wazig commands compile C++ with exceptions disabled when libc++ has no exception handling, so standard library programs link at every optimization level. Code containing `throw` or `try` now needs `-fexceptions` for the earlier compile-only behavior or `-fwasm-exceptions` for working exceptions. The generated WASI SDK layout keeps the WASI SDK default.
+- **WASI SDK objects with `-fno-lld`:** wazig's own WebAssembly linker accepts global-index relocations against data and function symbols, including the objects in .NET's zstd library.
+- **Static PIC objects with `-fno-lld`:** the linker defines `__memory_base`, `__table_base`, stack, and GOT globals as required by the WebAssembly PIC ABI, including archives whose objects disagree about the input globals' mutability.
+- **WebAssembly memory limits with `-fno-lld`:** initial and maximum memories can use the full 4 GiB wasm32 address space, and wasm64 memory limits are encoded without narrowing their page counts.
+- **WebAssembly table base with `-fno-lld`:** `--table-base` sets function pointer indexes, the element offset, `__table_base`, and the table size, including imported, exported, and growable tables.
+- **C++ weak symbols with `-fno-lld`:** inline variables, vtables, type information, and other COMDAT definitions have one selected address across object files. Strong data overrides weak data, and the first weak definition wins when there is no strong one.
+- **Undefined weak WebAssembly symbols:** C data and function pointers resolve to zero, while a direct call to an undefined weak function traps, matching `wasm-ld`. A weak `@extern` in Zig code compiled without LLVM is still an error when nothing defines it.
+- **Mixed weak and strong WebAssembly references:** a strong undefined reference is no longer hidden by an earlier weak reference, and weak C references use later Zig definitions instead of a null stub. With `-fno-lld`, a C function that is not defined and has no import name is an error, as with `wasm-ld`, unless `--import-symbols` is used. It used to become an import from `env`.
+- **WebAssembly function aliases:** multiple weak aliases of one function keep independent symbol names, bindings, exports, function pointers, constructors, and relocations, including through `build-obj`.
+- **WebAssembly object export names:** `export_name` stays separate from linker symbol resolution, survives relocatable links, and does not add the C symbol name through entry, explicit-export, or dynamic-export options. Exports from discarded weak and COMDAT definitions are removed, and conflicting export names are errors.
+- **Zig data exports and weak C data:** relocations and GOT entries in the defining C object and other objects all use the strong Zig export.
+- **Large unoptimized WebAssembly functions:** the post-link optimizer accepts the specification's full local-count range, so large `-O0` objects such as the SQLite amalgamation can be optimized and linked.
 - **`translate-c`:** updated to version 2.0.2 with fixes from [wazig-dev/translate-c](https://github.com/wazig-dev/translate-c) and [wazig-dev/arocc](https://github.com/wazig-dev/arocc):
   - `wchar.h`, `wctype.h`, and the socket headers translate for WASI, and so does CPython's `Python.h`.
   - Structs with alignment from a typedef, or with both `packed` and `aligned`, had the wrong size without a warning. Now they have the same layout as in C.
