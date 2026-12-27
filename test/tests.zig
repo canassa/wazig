@@ -2421,6 +2421,12 @@ pub fn isNative(actual_target: *const std.Build.ResolvedTarget, host: *const std
     if (actual.os.tag != host.os.tag)
         return false;
 
+    switch (actual_target.query.cpu_model) {
+        .baseline, .determined_by_arch_os => if (actual_target.query.cpu_features_add.isEmpty())
+            return true,
+        .native, .explicit => {},
+    }
+
     // This check is really only necessary for the case where `host.cpu.arch.isAarch64()` and
     // `actual.cpu.arch.isArm()`. As they are wholly separate `std.Target` families with their own
     // feature bits, the logic below would produce complete nonsense.
