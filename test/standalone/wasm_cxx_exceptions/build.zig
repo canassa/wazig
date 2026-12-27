@@ -525,7 +525,7 @@ fn addRun(
         "wasmtime",
         "run",
         "-W",
-        "component-model-async=y,component-model-async-stackful=y,component-model-more-async-builtins=y",
+        "component-model-async=y,component-model-more-async-builtins=y",
         "-S",
         "p3=y,inherit-network=y,allow-ip-name-lookup=y",
     }) else b.addRunArtifact(exe);
