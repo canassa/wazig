@@ -157,6 +157,7 @@ pub const ResolveError = error{
     NewLinkerIncompatibleObjectFormat,
     NewLinkerIncompatibleWithSelfHostedBackend,
     IncrementalMachOWithLlvm,
+    IncrementalAarch64MachODynamicLibrary,
 };
 
 pub fn resolve(options: Options) ResolveError!Config {
@@ -350,6 +351,17 @@ pub fn resolve(options: Options) ResolveError!Config {
             // Thread sanitization instrumentation requires the LLVM backend.
             if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
             break :b true;
+        }
+
+        if (options.emit_bin and
+            options.incremental and
+            options.have_zcu and
+            target.cpu.arch.isAarch64() and
+            target.ofmt == .macho and
+            is_dyn_lib and
+            options.use_llvm != true)
+        {
+            return error.IncrementalAarch64MachODynamicLibrary;
         }
 
         if (options.use_llvm) |x| {
