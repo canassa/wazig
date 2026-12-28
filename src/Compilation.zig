@@ -2795,7 +2795,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 } else if (target.isWasiLibC()) {
                     if (!std.zig.target.canBuildLibC(target)) return diag.fail(.cross_libc_unavailable);
 
-                    comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.execModelCrtFile(comp.config.wasi_exec_model))] = true;
+                    if (wasi_libc.needsCrt1(&comp.config, target)) {
+                        comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.execModelCrtFile(comp.config.wasi_exec_model))] = true;
+                    }
                     if (build_options.have_llvm and target.cpu.has(.wasm, .exception_handling)) {
                         comp.queued_jobs.wasi_libc_crt_file[@backingInt(wasi_libc.CrtFile.libc_a)] = true;
                     }
@@ -4254,7 +4256,6 @@ pub fn saveState(comp: *Compilation) !void {
             // function_exports_len: u32
             // error_name_table_ref_count: u32
             // tag_name_table_ref_count: u32
-            // any_tls_relocs: bool
             // any_passive_inits: bool
             // zcu_passive_inits: bool
         },
@@ -6818,6 +6819,8 @@ fn addCommonCCArgs(
         // we don't necessarily want.
         try argv.append(if (comp.config.pie) "-fPIE" else "-fno-PIE");
         try argv.append(if (mod.pic) "-fPIC" else "-fno-PIC");
+    } else if (target.cpu.arch.isWasm() and mod.pic) {
+        try argv.append(if (comp.config.pie) "-fPIE" else "-fPIC");
     }
 
     switch (target.os.tag) {
@@ -7821,7 +7824,8 @@ pub fn hasSharedLibraryExt(filename: []const u8) bool {
     if (mem.endsWith(u8, filename, ".so") or
         mem.endsWith(u8, filename, ".dll") or
         mem.endsWith(u8, filename, ".dylib") or
-        mem.endsWith(u8, filename, ".tbd"))
+        mem.endsWith(u8, filename, ".tbd") or
+        mem.endsWith(u8, filename, ".wasm"))
     {
         return true;
     }
