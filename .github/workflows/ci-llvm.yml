@@ -111,19 +111,24 @@ jobs:
             )
           done
 
+      # LLVM compiles everything again in each update, so run only the tests that change types and variables.
+      - name: Run incremental tests with the LLVM backend
+        run: |
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
+            -Dversion-string="$VERSION" \
+            -Dtest-target-filter=x86_64-linux-none-incremental-llvm \
+            -Dtest-filter=change_layout \
+            -Dtest-filter=change_inferred
+
       - name: Run the incremental tests for WebAssembly
         run: |
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-selfhosted \
             -fwasmtime
-          # Some of the others fail: https://github.com/wazig-dev/wazig/issues/167
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-incremental \
             -Dversion-string="$VERSION" \
             -Dtest-target-filter=wasm32-wasi-none-incremental-llvm \
-            -Dtest-filter=wasm_ \
-            -Dtest-filter=inline_fn \
-            -Dtest-filter=change_exports \
             -fwasmtime
 
       - name: Run the behavior tests with the LLVM backend
