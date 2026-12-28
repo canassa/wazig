@@ -236,6 +236,8 @@ uav_exports: std.array_hash_map.Auto(UavExport, Zcu.Export.Index) = .empty,
 imports: std.array_hash_map.Auto(InternPool.Nav.Index, String) = .empty,
 /// The subset of `imports` that the Zig code of the current update refers to. Populated by `flush`.
 zcu_externs: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty,
+/// Variables that the Zig code of this update accesses as thread-local.
+zcu_tls_accesses: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty,
 
 dwarf: ?Dwarf = null,
 
@@ -273,6 +275,8 @@ data_segments: std.array_hash_map.Auto(DataSegmentId, void) = .empty,
 /// Ordered list of non-import globals that will appear in the final binary.
 globals: std.array_hash_map.Auto(GlobalImport.Resolution, void) = .empty,
 got_globals: std.array_hash_map.Auto(GotGlobal, void) = .empty,
+/// Symbols that the code of an object accesses as thread-local, with the first such object.
+tls_accesses: std.array_hash_map.Auto(String, ObjectIndex) = .empty,
 global_imports: std.array_hash_map.Auto(String, GlobalImportId) = .empty,
 
 /// Ordered list of non-import tags that will appear in the final binary.
@@ -4530,6 +4534,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.uav_exports.deinit(gpa);
     wasm.imports.deinit(gpa);
     wasm.zcu_externs.deinit(gpa);
+    wasm.zcu_tls_accesses.deinit(gpa);
 
     wasm.flush_buffer.deinit(gpa);
 
@@ -4601,6 +4606,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_indirect_function_import_set.deinit(gpa);
     wasm.object_indirect_function_set.deinit(gpa);
     wasm.got_globals.deinit(gpa);
+    wasm.tls_accesses.deinit(gpa);
 
     wasm.string_bytes.deinit(gpa);
     wasm.string_table.deinit(gpa);
@@ -4865,6 +4871,7 @@ fn resetSymbols(wasm: *Wasm) void {
         "function_imports",
         "globals",
         "got_globals",
+        "tls_accesses",
         "global_imports",
         "tags",
         "tag_imports",
@@ -5129,7 +5136,7 @@ fn markFunction(wasm: *Wasm, i: ObjectFunctionIndex, override_export: bool) link
         }
     }
 
-    try wasm.markRelocations(function.relocations(wasm));
+    try wasm.markRelocations(function.relocations(wasm), function.object_index);
 }
 
 /// Whether the symbol of the function stands for it, and not for a definition in another object.
@@ -5231,7 +5238,7 @@ fn markGlobal(wasm: *Wasm, i: ObjectGlobalIndex, override_export: bool) link.Err
         .resolution = .fromObjectGlobal(wasm, i),
     });
 
-    try wasm.markRelocations(global.relocations(wasm));
+    try wasm.markRelocations(global.relocations(wasm), global.object_index);
 }
 
 pub fn markTagImport(
@@ -5317,7 +5324,7 @@ fn markDataSegment(wasm: *Wasm, segment_index: ObjectDataSegment.Index) link.Err
         (comp.config.import_memory and !wasm.isBss(segment.name));
 
     try wasm.data_segments.put(comp.gpa, .pack(wasm, .{ .object = segment_index }), {});
-    try wasm.markRelocations(segment.relocations(wasm));
+    try wasm.markRelocations(segment.relocations(wasm), segment.object_index);
 }
 
 pub fn markDataImport(
@@ -5360,7 +5367,7 @@ fn markData(wasm: *Wasm, i: ObjectData.Index) link.Error!void {
     try markDataSegment(wasm, resolved.ptr(wasm).segment);
 }
 
-fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Error!void {
+fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice, object_index: ObjectIndex) link.Error!void {
     const gpa = wasm.base.comp.gpa;
     for (relocs.slice.tags(wasm), relocs.slice.pointees(wasm), relocs.slice.offsets(wasm)) |tag, pointee, offset| {
         if (offset >= relocs.end) break;
@@ -5427,6 +5434,13 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .memory_addr_import_tls_sleb64,
             => {
                 const name = pointee.symbol_name;
+                switch (tag) {
+                    .memory_addr_import_tls_sleb, .memory_addr_import_tls_sleb64 => {
+                        const gop = try wasm.tls_accesses.getOrPut(gpa, name);
+                        if (!gop.found_existing) gop.value_ptr.* = object_index;
+                    },
+                    else => {},
+                }
                 const i = ObjectDataImport.Index.fromSymbolName(wasm, name).?;
                 try markDataImport(wasm, name, i.value(wasm), i);
             },
@@ -5510,6 +5524,7 @@ fn markTable(wasm: *Wasm, i: ObjectTableIndex) link.Error!void {
 /// something still refers to it. So follow the references from the code and from the exports.
 fn collectZcuReferences(wasm: *Wasm) Allocator.Error!void {
     wasm.zcu_externs.clearRetainingCapacity();
+    wasm.zcu_tls_accesses.clearRetainingCapacity();
     const gpa = wasm.base.comp.gpa;
     const zcu = wasm.base.comp.zcu orelse return;
     const ip = &zcu.intern_pool;
@@ -5526,7 +5541,11 @@ fn collectZcuReferences(wasm: *Wasm) Allocator.Error!void {
         const insts = wasm.mir_instructions.slice().subslice(func.instructions_off, func.instructions_len);
         const extra = wasm.mir_extra.items[func.extra_off..][0..func.extra_len];
         for (insts.items(.tag), insts.items(.data)) |tag, data| switch (tag) {
-            .nav_ref, .tls_nav_ref, .func_ref, .call_nav, .return_call_nav => try navs.put(gpa, data.nav_index, {}),
+            .nav_ref, .func_ref, .call_nav, .return_call_nav => try navs.put(gpa, data.nav_index, {}),
+            .tls_nav_ref => {
+                try navs.put(gpa, data.nav_index, {});
+                try wasm.zcu_tls_accesses.put(gpa, data.nav_index, {});
+            },
             .nav_ref_off => {
                 const field_index = std.meta.fieldIndex(Mir.NavRefOff, "nav_index").?;
                 try navs.put(gpa, @fromBackingInt(@intCast(extra[data.payload + field_index])), {});
@@ -6251,9 +6270,17 @@ pub fn syntheticDataAddr(wasm: *const Wasm, resolution: ObjectDataImport.Resolut
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
 pub fn navTlsOffset(wasm: *const Wasm, nav_index: InternPool.Nav.Index) u64 {
-    const addr = wasm.navAddr(nav_index);
-    const tls_start_addr = wasm.flush_buffer.data_segments.values()[0];
-    return addr - tls_start_addr;
+    return wasm.tlsOffset(wasm.navAddr(nav_index));
+}
+
+/// The offset from `__tls_base`. Without shared memory, that is the start of the thread-local data,
+/// or zero if there is none. So then this is also right for data that is not thread-local.
+pub fn tlsOffset(wasm: *const Wasm, addr: u64) u64 {
+    const tls_start_addr = if (wasm.base.comp.config.shared_memory)
+        wasm.flush_buffer.data_segments.values()[0]
+    else
+        wasm.flush_buffer.virtual_addrs.tls_base orelse 0;
+    return addr -% tls_start_addr;
 }
 
 /// Asserts it is called after `Flush.data_segments` is fully populated and sorted.
