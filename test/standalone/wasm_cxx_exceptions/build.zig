@@ -50,26 +50,28 @@ pub fn build(b: *std.Build) void {
     });
     run_step.dependOn(&root_feature.step);
 
-    const c_with_exceptions = b.createModule(.{
-        .root_source_file = b.path("c_module.zig"),
-        .target = target_with_exceptions,
-        .optimize = optimize,
-    });
-    c_with_exceptions.addCSourceFile(.{
-        .file = b.path("exceptions.cpp"),
-        .flags = &.{"-fwasm-exceptions"},
-    });
-    const root_without_exceptions = b.createModule(.{
-        .root_source_file = b.path("root.zig"),
-        .target = target_without_exceptions,
-        .optimize = optimize,
-    });
-    root_without_exceptions.addImport("c", c_with_exceptions);
-    const c_feature = b.addObject(.{
-        .name = "root-no-feature-c-feature",
-        .root_module = root_without_exceptions,
-    });
-    run_step.dependOn(&c_feature.step);
+    for ([_][]const u8{ "-fwasm-exceptions", "-fexceptions" }) |flag| {
+        const c_with_exceptions = b.createModule(.{
+            .root_source_file = b.path("c_module.zig"),
+            .target = target_with_exceptions,
+            .optimize = optimize,
+        });
+        c_with_exceptions.addCSourceFile(.{
+            .file = b.path("exceptions.cpp"),
+            .flags = &.{flag},
+        });
+        const root_without_exceptions = b.createModule(.{
+            .root_source_file = b.path("root.zig"),
+            .target = target_without_exceptions,
+            .optimize = optimize,
+        });
+        root_without_exceptions.addImport("c", c_with_exceptions);
+        const c_feature = b.addObject(.{
+            .name = "root-no-feature-c-feature",
+            .root_module = root_without_exceptions,
+        });
+        run_step.dependOn(&c_feature.step);
+    }
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const target = b.resolveTargetQuery(.{
@@ -83,6 +85,15 @@ pub fn build(b: *std.Build) void {
             link_step.dependOn(&exe.step);
             addRun(b, run_step, exe, os_tag, main_output);
         }
+
+        // The CPU feature is enough for C++.
+        const feature_only_cxx = b.addExecutable(.{
+            .name = b.fmt("eh-{t}-feature-only", .{os_tag}),
+            .root_module = createModule(b, target, optimize),
+        });
+        feature_only_cxx.root_module.addCSourceFiles(.{ .files = &.{ "main.cpp", "archive_exceptions.cpp" } });
+        link_step.dependOn(&feature_only_cxx.step);
+        addRun(b, run_step, feature_only_cxx, os_tag, main_output);
 
         const no_lld = addExecutable(b, target, optimize, b.fmt("eh-{t}-no-lld", .{os_tag}));
         no_lld.use_lld = false;
@@ -261,6 +272,72 @@ pub fn build(b: *std.Build) void {
         "-wasm-enable-eh",
     }, "exceptions.cpp", "eh.s");
     expectAssemblyMatch(b, run_step, eh_asm, "try_table", true);
+
+    // `-fexceptions`, which the launchers of `wazig wasi-sdk` pass, turns exceptions on, but does not
+    // say how they work.
+    const feature_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip1",
+        "-mcpu=generic+exception_handling",
+        "-fexceptions",
+        "-O2",
+    }, "exceptions.cpp", "feature.s");
+    expectAssemblyMatch(b, run_step, feature_asm, "try_table", true);
+
+    const no_exceptions = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "c++",
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-fexceptions",
+        "-fno-exceptions",
+        "-c",
+    });
+    no_exceptions.addFileArg(b.path("no_exceptions.cpp"));
+    no_exceptions.addArgs(&.{ "-o", "/dev/null" });
+    run_step.dependOn(&no_exceptions.step);
+
+    // Only LLVM sees this option, but Clang has to use the same model.
+    const llvm_option_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-wasip2",
+        "-mcpu=generic+exception_handling",
+        "-Xclang",
+        "-mllvm",
+        "-Xclang",
+        "--wasm-enable-eh",
+        "-O2",
+    }, "exceptions.cpp", "llvm-option.s");
+    expectAssemblyMatch(b, run_step, llvm_option_asm, "try_table", true);
+
+    // These options do not work together with `-fwasm-exceptions`, and must not crash LLVM.
+    for ([_][]const u8{ "--wasm-enable-eh=false", "-enable-emscripten-sjlj" }) |option| {
+        const other_model = b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "c++",
+            "-target",
+            "wasm32-wasip2",
+            "-mcpu=generic+exception_handling",
+            "-mllvm",
+            option,
+            "-O2",
+            "-c",
+        });
+        other_model.addFileArg(b.path("ordinary_exceptions.cpp"));
+        other_model.addArgs(&.{ "-o", "/dev/null" });
+        run_step.dependOn(&other_model.step);
+    }
+
+    // There is no library that catches exceptions here, so the program must not need one.
+    const freestanding_asm = compileToAssembly(b, "c++", &.{
+        "-target",
+        "wasm32-freestanding",
+        "-mcpu=generic+exception_handling",
+        "-O2",
+    }, "exceptions.cpp", "freestanding.s");
+    expectAssemblyMatch(b, run_step, freestanding_asm, "might_throw", true);
+    expectAssemblyMatch(b, run_step, freestanding_asm, "try_table|__cxa_begin_catch", false);
 
     const sjlj_asm = compileToAssembly(b, "cc", &.{
         "-target",

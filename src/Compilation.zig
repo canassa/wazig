@@ -5149,6 +5149,7 @@ pub fn obtainCObjectCacheManifest(
     cache_helpers.addModule(&man.hash, owner_mod);
     man.hash.addListOfBytes(comp.global_cc_argv);
     man.hash.add(comp.config.link_libcpp);
+    man.hash.add(libcxx.hasExceptions(comp.getTarget()));
 
     // When libc_installation is null it means that Zig generated this dir list
     // based on the zig library directory alone. The zig lib directory file
@@ -6875,13 +6876,34 @@ pub fn addCCArgs(
         });
     }
 
-    if (!libcxx.hasExceptions(comp.getTarget()) and
-        ext.isCpp() and
-        !try cxxExceptionsRequested(arena, comp.io, comp.global_cc_argv) and
-        !try cxxExceptionsRequested(arena, comp.io, mod.cc_argv) and
-        !try cxxExceptionsRequested(arena, comp.io, extra_flags))
-    {
-        try argv.append("-fno-exceptions");
+    if (ext.isCpp() and target.cpu.arch.isWasm()) {
+        var options: CxxExceptionOptions = .{};
+        try parseCxxExceptionOptions(arena, comp.io, comp.global_cc_argv, 0, &options);
+        try parseCxxExceptionOptions(arena, comp.io, mod.cc_argv, 0, &options);
+        try parseCxxExceptionOptions(arena, comp.io, extra_flags, 0, &options);
+
+        const libcxx_has_exceptions = libcxx.hasExceptions(comp.getTarget());
+        if (!libcxx_has_exceptions and options.enabled != true and !options.has_config and
+            (options.model == .default or options.model == .not_wasm))
+        {
+            try argv.append("-fno-exceptions");
+        } else if (target.cpu.has(.wasm, .exception_handling) and options.enabled != false) {
+            // With this feature but without an exception model, LLVM drops every `catch`, or
+            // crashes if it optimizes the code. On WASI, libc++abi and libunwind can catch, so make
+            // it work. For other targets there are no such libraries, so keep dropping it, but do
+            // it in Clang, before LLVM can crash.
+            switch (options.model) {
+                .default => if (target.os.tag.isWasi() and libcxx_has_exceptions) {
+                    try argv.append("-fwasm-exceptions");
+                } else if (!options.has_config) {
+                    try argv.append("-fignore-exceptions");
+                },
+                // The option can be one that only LLVM sees. Clang has to know it too.
+                .wasm => try argv.append("-fwasm-exceptions"),
+                .not_wasm => try argv.append("-fignore-exceptions"),
+                .other => {},
+            }
+        }
     }
 
     if (target_util.llvmMachineAbi(target)) |mabi| {
@@ -7035,24 +7057,42 @@ pub fn addCCArgs(
     try argv.appendSlice(mod.cc_argv);
 }
 
-fn cxxExceptionsRequested(arena: Allocator, io: Io, argv: []const []const u8) !bool {
-    return cxxExceptionsRequestedInner(arena, io, argv, 0);
-}
+/// What the options of a C++ file say about exceptions.
+const CxxExceptionOptions = struct {
+    /// The last option that turned exceptions on or off.
+    enabled: ?bool = null,
+    /// How exceptions work. `other` is also used if they are ignored.
+    model: enum { default, wasm, not_wasm, other } = .default,
+    /// A configuration file can contain any of these options. They come before the others.
+    has_config: bool = false,
+};
 
-fn cxxExceptionsRequestedInner(
+fn parseCxxExceptionOptions(
     arena: Allocator,
     io: Io,
     argv: []const []const u8,
     depth: u8,
-) !bool {
+    options: *CxxExceptionOptions,
+) !void {
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
-        if (mem.eql(u8, arg, "--config") or
-            mem.startsWith(u8, arg, "--config=") or
-            mem.eql(u8, arg, "-fignore-exceptions"))
+        if (mem.eql(u8, arg, "--config") or mem.startsWith(u8, arg, "--config=")) {
+            options.has_config = true;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-fwasm-exceptions")) {
+            options.model = .wasm;
+            continue;
+        }
+        if (mem.startsWith(u8, arg, "-exception-model") or
+            mem.eql(u8, arg, "-fignore-exceptions") or
+            mem.eql(u8, arg, "-fdwarf-exceptions") or
+            mem.eql(u8, arg, "-fseh-exceptions") or
+            mem.eql(u8, arg, "-fsjlj-exceptions"))
         {
-            return true;
+            options.model = .other;
+            continue;
         }
         if (depth < 8) {
             if (mem.cutPrefix(u8, arg, "@")) |response_path| {
@@ -7067,15 +7107,17 @@ fn cxxExceptionsRequestedInner(
                 while (response.next()) |response_arg| {
                     try response_args.append(arena, response_arg);
                 }
-                if (try cxxExceptionsRequestedInner(arena, io, response_args.items, depth + 1)) return true;
+                try parseCxxExceptionOptions(arena, io, response_args.items, depth + 1, options);
                 continue;
             }
         }
-        if (mem.eql(u8, arg, "-fexceptions") or
-            mem.eql(u8, arg, "-fcxx-exceptions") or
-            mem.eql(u8, arg, "-fwasm-exceptions"))
-        {
-            return true;
+        if (mem.eql(u8, arg, "-fexceptions") or mem.eql(u8, arg, "-fcxx-exceptions")) {
+            options.enabled = true;
+            continue;
+        }
+        if (mem.eql(u8, arg, "-fno-exceptions") or mem.eql(u8, arg, "-fno-cxx-exceptions")) {
+            options.enabled = false;
+            continue;
         }
 
         const joined_mllvm = if (mem.cutPrefix(u8, arg, "-mllvm=")) |mllvm_arg|
@@ -7093,13 +7135,20 @@ fn cxxExceptionsRequestedInner(
             break :mllvm_arg mem.cutPrefix(u8, argv[i], "-Xclang=") orelse argv[i];
         };
 
-        const option = mem.cutPrefix(u8, mllvm_arg, "-wasm-enable-eh") orelse continue;
-        if (option.len == 0) return true;
-        if (option[0] != '=') continue;
-        const value = option[1..];
-        if (std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1")) return true;
+        // LLVM accepts one or two dashes.
+        const option = mem.trimStart(u8, mllvm_arg, "-");
+        const name = mem.sliceTo(option, '=');
+        const value = if (name.len == option.len) "true" else option[name.len + 1 ..];
+        const enabled = value.len == 0 or std.ascii.eqlIgnoreCase(value, "true") or mem.eql(u8, value, "1");
+        if (mem.eql(u8, name, "wasm-enable-eh")) {
+            options.model = if (enabled) .wasm else .not_wasm;
+        } else if (enabled and mem.eql(u8, name, "enable-emscripten-cxx-exceptions")) {
+            options.model = .other;
+        } else if (enabled and mem.eql(u8, name, "enable-emscripten-sjlj")) {
+            // Clang rejects this together with `-fwasm-exceptions`.
+            options.model = .not_wasm;
+        }
     }
-    return false;
 }
 
 fn failCObjRetryable(
