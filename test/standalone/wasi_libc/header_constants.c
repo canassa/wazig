@@ -48,14 +48,14 @@ HAS_TYPE(listen, int(int, int));
 HAS_TYPE(connect, int(int, const struct sockaddr *, socklen_t));
 HAS_TYPE(setsockopt, int(int, int, int, const void *, socklen_t));
 HAS_TYPE(freeaddrinfo, void(struct addrinfo *));
+HAS_TYPE(sendmsg, ssize_t(int, const struct msghdr *, int));
+HAS_TYPE(recvmsg, ssize_t(int, struct msghdr *, int));
 #endif
 
 #if PREVIEW == 3
 #if !defined(_POSIX_THREADS) || defined(pthread_create) || _WASI_STRICT_PTHREAD != 1 || !defined(__wasi_cooperative_threads__)
 #error "threads"
 #endif
-HAS_TYPE(sendmsg, ssize_t(int, const struct msghdr *, int));
-HAS_TYPE(recvmsg, ssize_t(int, struct msghdr *, int));
 HAS_TYPE(pthread_exit, void(void *));
 #endif
 

@@ -1,14 +1,19 @@
-//! POSIX socket and DNS (`sys/socket.h`, `netdb.h`) implementation for WASI Preview 3
-//! (`wasm32-wasip3` and `wasm64-wasip3`), backed by `std.os.wasi.p3` (`wasi:sockets@0.3.0`).
+//! POSIX socket and DNS (`sys/socket.h`, `netdb.h`) implementation for WASI Preview 2
+//! and Preview 3, backed by the matching `std.os.wasi` socket layer.
 
 const builtin = @import("builtin");
 const std = @import("std");
 const symbol = @import("../c.zig").symbol;
 const wasi = std.os.wasi;
-const p3 = wasi.p3;
+const net = if (builtin.os.tag == .wasip2) wasi.p2 else wasi.p3;
+const p2_socket_ops = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
+    fn install() void {}
+};
 
 comptime {
-    if (builtin.os.tag != .wasip3) @compileError("wasi_sockets.zig is only for wasip3");
+    if (builtin.os.tag != .wasip2 and builtin.os.tag != .wasip3) {
+        @compileError("wasi_sockets.zig is only for wasip2 and wasip3");
+    }
 }
 
 const c_malloc = @extern(*const fn (usize) callconv(.c) ?[*]align(@alignOf(usize)) u8, .{ .name = "malloc" });
@@ -139,7 +144,10 @@ const AddrinfoNode = extern struct {
 };
 
 comptime {
-    if (builtin.target.isWasiLibC() and builtin.os.tag == .wasip3 and builtin.link_libc) {
+    if (builtin.target.isWasiLibC() and
+        (builtin.os.tag == .wasip2 or builtin.os.tag == .wasip3) and
+        builtin.link_libc)
+    {
         symbol(&socketWasi, "socket");
         symbol(&bindWasi, "bind");
         symbol(&connectWasi, "connect");
@@ -168,8 +176,19 @@ fn setErrno(e: wasi.errno_t) void {
     std.c._errno().* = @backingInt(e);
 }
 
+fn setFdErrno(fd: c_int, err: wasi.errno_t) void {
+    if (builtin.os.tag == .wasip2 and err == .BADF) {
+        var stat: wasi.fdstat_t = undefined;
+        if (wasi.fd_fdstat_get(fd, &stat) == .SUCCESS) {
+            setErrno(.NOTSOCK);
+            return;
+        }
+    }
+    setErrno(err);
+}
+
 fn parseSockaddr(addr_ptr: ?*const anyopaque, addrlen: u32) union(enum) {
-    ok: p3.IpSocketAddress,
+    ok: net.IpSocketAddress,
     unspec,
     err: wasi.errno_t,
 } {
@@ -181,7 +200,7 @@ fn parseSockaddr(addr_ptr: ?*const anyopaque, addrlen: u32) union(enum) {
         AF_UNSPEC => return .unspec,
         AF_INET => {
             if (addrlen < 8) return .{ .err = .INVAL };
-            var out: p3.IpSocketAddress = .{
+            var out: net.IpSocketAddress = .{
                 .family = .ipv4,
                 .port = std.mem.readInt(u16, bytes[2..4], .big),
             };
@@ -190,7 +209,7 @@ fn parseSockaddr(addr_ptr: ?*const anyopaque, addrlen: u32) union(enum) {
         },
         AF_INET6 => {
             if (addrlen < 28) return .{ .err = .INVAL };
-            var out: p3.IpSocketAddress = .{
+            var out: net.IpSocketAddress = .{
                 .family = .ipv6,
                 .port = std.mem.readInt(u16, bytes[2..4], .big),
                 .flow_info = std.mem.readInt(u32, bytes[4..8], .little),
@@ -203,7 +222,7 @@ fn parseSockaddr(addr_ptr: ?*const anyopaque, addrlen: u32) union(enum) {
     }
 }
 
-fn writeSockaddr(addr: p3.IpSocketAddress, out_ptr: ?*anyopaque, out_len: ?*u32) void {
+fn writeSockaddr(addr: net.IpSocketAddress, out_ptr: ?*anyopaque, out_len: ?*u32) void {
     const len_ptr = out_len orelse return;
     var tmp: [32]u8 = @splat(0);
     const full_len: u32 = switch (addr.family) {
@@ -230,7 +249,7 @@ fn writeSockaddr(addr: p3.IpSocketAddress, out_ptr: ?*anyopaque, out_len: ?*u32)
     len_ptr.* = full_len;
 }
 
-fn translateSendFlags(flags: c_int) ?p3.SockMsgFlags {
+fn translateSendFlags(flags: c_int) ?net.SockMsgFlags {
     const allowed = MSG_DONTWAIT | MSG_NOSIGNAL;
     if ((flags & ~allowed) != 0) return null;
     return .{
@@ -239,7 +258,7 @@ fn translateSendFlags(flags: c_int) ?p3.SockMsgFlags {
     };
 }
 
-fn translateRecvFlags(flags: c_int) ?p3.SockMsgFlags {
+fn translateRecvFlags(flags: c_int) ?net.SockMsgFlags {
     const allowed = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
     if ((flags & ~allowed) != 0) return null;
     return .{
@@ -252,7 +271,8 @@ fn translateRecvFlags(flags: c_int) ?p3.SockMsgFlags {
 }
 
 fn socketWasi(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_int {
-    const family: p3.IpAddressFamily = switch (domain) {
+    p2_socket_ops.install();
+    const family: net.IpAddressFamily = switch (domain) {
         AF_INET => .ipv4,
         AF_INET6 => .ipv6,
         else => {
@@ -264,7 +284,7 @@ fn socketWasi(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_i
     const nonblocking = (sock_type & SOCK_NONBLOCK) != 0;
     const base_type = sock_type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
 
-    const kind: p3.FdKind = switch (base_type) {
+    const kind: net.FdKind = switch (base_type) {
         SOCK_STREAM => blk: {
             if (protocol != 0 and protocol != IPPROTO_TCP) {
                 setErrno(.PROTONOSUPPORT);
@@ -286,7 +306,7 @@ fn socketWasi(domain: c_int, sock_type: c_int, protocol: c_int) callconv(.c) c_i
     };
 
     var fd: wasi.fd_t = -1;
-    switch (p3.sockCreate(kind, family, nonblocking, &fd)) {
+    switch (net.sockCreate(kind, family, nonblocking, &fd)) {
         .SUCCESS => return fd,
         else => |e| {
             setErrno(e);
@@ -304,14 +324,14 @@ fn bindWasi(sockfd: c_int, addr: ?*const anyopaque, addrlen: u32) callconv(.c) c
             return -1;
         },
         .err => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     };
-    switch (p3.sockBind(sockfd, ip_addr)) {
+    switch (net.sockBind(sockfd, ip_addr)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -321,23 +341,23 @@ fn connectWasi(sockfd: c_int, addr: ?*const anyopaque, addrlen: u32) callconv(.c
     const parsed = parseSockaddr(addr, addrlen);
     switch (parsed) {
         .unspec => {
-            switch (p3.sockDisconnect(sockfd)) {
+            switch (net.sockDisconnect(sockfd)) {
                 .SUCCESS => return 0,
                 else => |e| {
-                    setErrno(e);
+                    setFdErrno(sockfd, e);
                     return -1;
                 },
             }
         },
         .err => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
         .ok => |ip_addr| {
-            switch (p3.sockConnect(sockfd, ip_addr)) {
+            switch (net.sockConnect(sockfd, ip_addr)) {
                 .SUCCESS => return 0,
                 else => |e| {
-                    setErrno(e);
+                    setFdErrno(sockfd, e);
                     return -1;
                 },
             }
@@ -347,10 +367,10 @@ fn connectWasi(sockfd: c_int, addr: ?*const anyopaque, addrlen: u32) callconv(.c
 
 fn listenWasi(sockfd: c_int, backlog: c_int) callconv(.c) c_int {
     const bl: u64 = if (backlog <= 0) 128 else @intCast(backlog);
-    switch (p3.sockListen(sockfd, bl)) {
+    switch (net.sockListen(sockfd, bl)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -371,15 +391,15 @@ fn accept4Wasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32, flags: c_int) c
     }
     const fdflags: wasi.fdflags_t = .{ .NONBLOCK = (flags & SOCK_NONBLOCK) != 0 };
     var new_fd: wasi.fd_t = -1;
-    var peer_addr: p3.IpSocketAddress = .{};
+    var peer_addr: net.IpSocketAddress = .{};
     const need_addr = addr != null;
-    switch (p3.sockAcceptAddr(sockfd, fdflags, &new_fd, if (need_addr) &peer_addr else null)) {
+    switch (net.sockAcceptAddr(sockfd, fdflags, &new_fd, if (need_addr) &peer_addr else null)) {
         .SUCCESS => {
             if (need_addr) writeSockaddr(peer_addr, addr, addrlen);
             return new_fd;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -401,7 +421,7 @@ fn sendtoWasi(
         setErrno(.OPNOTSUPP);
         return -1;
     };
-    var dest: ?p3.IpSocketAddress = null;
+    var dest: ?net.IpSocketAddress = null;
     if (dest_addr != null or addrlen != 0) {
         switch (parseSockaddr(dest_addr, addrlen)) {
             .ok => |a| dest = a,
@@ -410,7 +430,7 @@ fn sendtoWasi(
                 return -1;
             },
             .err => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -418,10 +438,10 @@ fn sendtoWasi(
     const clamped_len = @min(len, @as(usize, std.math.maxInt(isize)));
     const iov = wasi.ciovec_t{ .base = buf, .len = clamped_len };
     var nwritten: usize = 0;
-    switch (p3.sockSendTo(sockfd, (&iov)[0..1], 1, mflags, dest, &nwritten)) {
+    switch (net.sockSendTo(sockfd, (&iov)[0..1], 1, mflags, dest, &nwritten)) {
         .SUCCESS => return @intCast(nwritten),
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -453,7 +473,7 @@ fn sendmsgWasi(sockfd: c_int, msg_opt: ?*const Msghdr, flags: c_int) callconv(.c
         setErrno(.OPNOTSUPP);
         return -1;
     };
-    var dest: ?p3.IpSocketAddress = null;
+    var dest: ?net.IpSocketAddress = null;
     if (msg.msg_name != null or msg.msg_namelen != 0) {
         switch (parseSockaddr(msg.msg_name, msg.msg_namelen)) {
             .ok => |a| dest = a,
@@ -462,7 +482,7 @@ fn sendmsgWasi(sockfd: c_int, msg_opt: ?*const Msghdr, flags: c_int) callconv(.c
                 return -1;
             },
             .err => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -477,10 +497,10 @@ fn sendmsgWasi(sockfd: c_int, msg_opt: ?*const Msghdr, flags: c_int) callconv(.c
         return -1;
     }
     var nwritten: usize = 0;
-    switch (p3.sockSendTo(sockfd, iovs, iovs_len, mflags, dest, &nwritten)) {
+    switch (net.sockSendTo(sockfd, iovs, iovs_len, mflags, dest, &nwritten)) {
         .SUCCESS => return @intCast(nwritten),
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -509,16 +529,16 @@ fn recvfromWasi(
     const clamped_len = @min(len, @as(usize, std.math.maxInt(isize)));
     const iov = wasi.iovec_t{ .base = buf, .len = clamped_len };
     var nread: usize = 0;
-    var out_flags: p3.SockMsgFlags = .{};
-    var sender: p3.IpSocketAddress = .{};
+    var out_flags: net.SockMsgFlags = .{};
+    var sender: net.IpSocketAddress = .{};
     const want_src = src_addr != null;
-    switch (p3.sockRecvFrom(sockfd, (&iov)[0..1], 1, mflags, &nread, &out_flags, if (want_src) &sender else null)) {
+    switch (net.sockRecvFrom(sockfd, (&iov)[0..1], 1, mflags, &nread, &out_flags, if (want_src) &sender else null)) {
         .SUCCESS => {
             if (want_src) writeSockaddr(sender, src_addr, addrlen);
             return @intCast(@min(nread, @as(usize, std.math.maxInt(isize))));
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -547,10 +567,10 @@ fn recvmsgWasi(sockfd: c_int, msg_opt: ?*Msghdr, flags: c_int) callconv(.c) isiz
         return -1;
     }
     var nread: usize = 0;
-    var out_flags: p3.SockMsgFlags = .{};
-    var sender: p3.IpSocketAddress = .{};
+    var out_flags: net.SockMsgFlags = .{};
+    var sender: net.IpSocketAddress = .{};
     const want_src = msg.msg_name != null and msg.msg_namelen > 0;
-    switch (p3.sockRecvFrom(sockfd, iovs, iovs_len, mflags, &nread, &out_flags, if (want_src) &sender else null)) {
+    switch (net.sockRecvFrom(sockfd, iovs, iovs_len, mflags, &nread, &out_flags, if (want_src) &sender else null)) {
         .SUCCESS => {
             if (want_src) writeSockaddr(sender, msg.msg_name, &msg.msg_namelen);
             msg.msg_controllen = 0;
@@ -558,7 +578,7 @@ fn recvmsgWasi(sockfd: c_int, msg_opt: ?*Msghdr, flags: c_int) callconv(.c) isiz
             return @intCast(@min(nread, @as(usize, std.math.maxInt(isize))));
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -573,10 +593,10 @@ fn shutdownWasi(sockfd: c_int, how: c_int) callconv(.c) c_int {
         .RD = (how & SHUT_RD) != 0,
         .WR = (how & SHUT_WR) != 0,
     };
-    switch (p3.sockShutdown(sockfd, sd)) {
+    switch (net.sockShutdown(sockfd, sd)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -587,14 +607,14 @@ fn getsocknameWasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32) callconv(.c
         setErrno(.INVAL);
         return -1;
     }
-    var local: p3.IpSocketAddress = .{};
-    switch (p3.sockGetLocalAddr(sockfd, &local)) {
+    var local: net.IpSocketAddress = .{};
+    switch (net.sockGetLocalAddr(sockfd, &local)) {
         .SUCCESS => {
             writeSockaddr(local, addr, addrlen);
             return 0;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -605,14 +625,14 @@ fn getpeernameWasi(sockfd: c_int, addr: ?*anyopaque, addrlen: ?*u32) callconv(.c
         setErrno(.INVAL);
         return -1;
     }
-    var remote: p3.IpSocketAddress = .{};
-    switch (p3.sockGetRemoteAddr(sockfd, &remote)) {
+    var remote: net.IpSocketAddress = .{};
+    switch (net.sockGetRemoteAddr(sockfd, &remote)) {
         .SUCCESS => {
             writeSockaddr(remote, addr, addrlen);
             return 0;
         },
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -647,11 +667,11 @@ fn readOptInt(optval: ?[*]const u8, optlen: u32) ?c_int {
 }
 
 fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, optlen: ?*u32) callconv(.c) c_int {
-    var fam: p3.IpAddressFamily = .ipv4;
-    switch (p3.sockGetFamily(sockfd, &fam)) {
+    var fam: net.IpAddressFamily = .ipv4;
+    switch (net.sockGetFamily(sockfd, &fam)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -668,18 +688,17 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
         setErrno(.INVAL);
         return -1;
     }
-
     if (level == SOL_SOCKET and (optname == SO_RCVTIMEO or optname == SO_SNDTIMEO)) {
         if (ol.* < @sizeOf(Timeval)) {
             setErrno(.INVAL);
             return -1;
         }
         var ns: u64 = 0;
-        const opt: p3.SockOpt = if (optname == SO_RCVTIMEO) .so_rcvtimeo_ns else .so_sndtimeo_ns;
-        switch (p3.sockGetOptU64(sockfd, opt, &ns)) {
+        const opt: net.SockOpt = if (optname == SO_RCVTIMEO) .so_rcvtimeo_ns else .so_sndtimeo_ns;
+        switch (net.sockGetOptU64(sockfd, opt, &ns)) {
             .SUCCESS => {},
             else => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
@@ -693,7 +712,7 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
         return 0;
     }
 
-    const opt: p3.SockOpt = switch (level) {
+    const opt: net.SockOpt = switch (level) {
         SOL_SOCKET => switch (optname) {
             SO_TYPE => .so_type,
             SO_DOMAIN => .so_domain,
@@ -753,10 +772,10 @@ fn getsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]u8, o
     };
 
     var raw: u64 = 0;
-    switch (p3.sockGetOptU64(sockfd, opt, &raw)) {
+    switch (net.sockGetOptU64(sockfd, opt, &raw)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -786,21 +805,21 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
             return -1;
         }
         const ns: u64 = @as(u64, @intCast(tv.tv_sec)) *| NSEC_PER_SEC +| @as(u64, @intCast(tv.tv_usec)) *| 1000;
-        const opt: p3.SockOpt = if (optname == SO_RCVTIMEO) .so_rcvtimeo_ns else .so_sndtimeo_ns;
-        switch (p3.sockSetOptU64(sockfd, opt, ns)) {
+        const opt: net.SockOpt = if (optname == SO_RCVTIMEO) .so_rcvtimeo_ns else .so_sndtimeo_ns;
+        switch (net.sockSetOptU64(sockfd, opt, ns)) {
             .SUCCESS => return 0,
             else => |e| {
-                setErrno(e);
+                setFdErrno(sockfd, e);
                 return -1;
             },
         }
     }
 
-    var fam: p3.IpAddressFamily = .ipv4;
-    switch (p3.sockGetFamily(sockfd, &fam)) {
+    var fam: net.IpAddressFamily = .ipv4;
+    switch (net.sockGetFamily(sockfd, &fam)) {
         .SUCCESS => {},
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -810,7 +829,7 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
         return -1;
     };
 
-    const opt: p3.SockOpt = switch (level) {
+    const opt: net.SockOpt = switch (level) {
         SOL_SOCKET => switch (optname) {
             SO_REUSEADDR => .so_reuseaddr,
             SO_KEEPALIVE => .so_keepalive,
@@ -891,10 +910,10 @@ fn setsockoptWasi(sockfd: c_int, level: c_int, optname: c_int, optval: ?[*]const
         },
     };
 
-    switch (p3.sockSetOptU64(sockfd, opt, uval)) {
+    switch (net.sockSetOptU64(sockfd, opt, uval)) {
         .SUCCESS => return 0,
         else => |e| {
-            setErrno(e);
+            setFdErrno(sockfd, e);
             return -1;
         },
     }
@@ -962,7 +981,7 @@ fn parseServicePort(service: ?[*:0]const u8, numeric_only: bool) union(enum) { o
 }
 
 fn allocAddrinfoNode(
-    addr: p3.IpSocketAddress,
+    addr: net.IpSocketAddress,
     socktype: c_int,
     protocol: c_int,
     canon: ?[]const u8,
@@ -1064,14 +1083,14 @@ fn getaddrinfoWasi(
     }
     if (ncombos == 0) return EAI_SERVICE;
 
-    var addrs: [64]p3.IpSocketAddress = undefined;
+    var addrs: [64]net.IpSocketAddress = undefined;
     var naddrs: usize = 0;
     var canon_slice: ?[]const u8 = null;
 
     if (node_opt == null) {
         const passive = (ai_flags & AI_PASSIVE) != 0;
         if (ai_family == AF_UNSPEC or ai_family == AF_INET) {
-            var a4: p3.IpSocketAddress = .{ .family = .ipv4, .port = port };
+            var a4: net.IpSocketAddress = .{ .family = .ipv4, .port = port };
             if (!passive) {
                 a4.bytes[0] = 127;
                 a4.bytes[3] = 1;
@@ -1080,7 +1099,7 @@ fn getaddrinfoWasi(
             naddrs += 1;
         }
         if (ai_family == AF_UNSPEC or ai_family == AF_INET6) {
-            var a6: p3.IpSocketAddress = .{ .family = .ipv6, .port = port };
+            var a6: net.IpSocketAddress = .{ .family = .ipv6, .port = port };
             if (!passive) a6.bytes[15] = 1;
             addrs[naddrs] = a6;
             naddrs += 1;
@@ -1098,12 +1117,12 @@ fn getaddrinfoWasi(
         if (c_inet_pton(AF_INET, node_z, @ptrCast(&v4_bytes)) == 1) {
             numeric_matched = true;
             if (ai_family == AF_UNSPEC or ai_family == AF_INET) {
-                var a4: p3.IpSocketAddress = .{ .family = .ipv4, .port = port };
+                var a4: net.IpSocketAddress = .{ .family = .ipv4, .port = port };
                 @memcpy(a4.bytes[0..4], &v4_bytes);
                 addrs[naddrs] = a4;
                 naddrs += 1;
             } else if (ai_family == AF_INET6 and (ai_flags & AI_V4MAPPED) != 0) {
-                var a6: p3.IpSocketAddress = .{ .family = .ipv6, .port = port };
+                var a6: net.IpSocketAddress = .{ .family = .ipv6, .port = port };
                 a6.bytes[10] = 0xff;
                 a6.bytes[11] = 0xff;
                 @memcpy(a6.bytes[12..16], &v4_bytes);
@@ -1130,7 +1149,7 @@ fn getaddrinfoWasi(
                 if (c_inet_pton(AF_INET6, z, @ptrCast(&v6_bytes)) == 1) {
                     numeric_matched = true;
                     if (ai_family == AF_UNSPEC or ai_family == AF_INET6) {
-                        var a6: p3.IpSocketAddress = .{
+                        var a6: net.IpSocketAddress = .{
                             .family = .ipv6,
                             .port = port,
                             .scope_id = scope_id,
@@ -1149,16 +1168,16 @@ fn getaddrinfoWasi(
         if (!numeric_matched) {
             if ((ai_flags & AI_NUMERICHOST) != 0) return EAI_NONAME;
             const want_v4mapped = ai_family == AF_INET6 and (ai_flags & AI_V4MAPPED) != 0;
-            const filter: ?p3.IpAddressFamily = if (ai_family == AF_INET)
+            const filter: ?net.IpAddressFamily = if (ai_family == AF_INET)
                 .ipv4
             else if (ai_family == AF_INET6 and !want_v4mapped)
                 .ipv6
             else
                 null;
 
-            var raw_ips: [64]p3.IpAddress = undefined;
+            var raw_ips: [64]net.IpAddress = undefined;
             var raw_count: usize = 0;
-            switch (p3.resolveAddressesFiltered(node_s, filter, &raw_ips, &raw_count)) {
+            switch (net.resolveAddressesFiltered(node_s, filter, &raw_ips, &raw_count)) {
                 .success => {},
                 .access_denied => {
                     setErrno(.ACCES);
@@ -1185,7 +1204,7 @@ fn getaddrinfoWasi(
             if (want_v4mapped and (naddrs == 0 or (ai_flags & AI_ALL) != 0)) {
                 for (raw_ips[0..raw_count]) |ip| {
                     if (ip.family == .ipv4 and naddrs < addrs.len) {
-                        var a6: p3.IpSocketAddress = .{ .family = .ipv6, .port = port };
+                        var a6: net.IpSocketAddress = .{ .family = .ipv6, .port = port };
                         a6.bytes[10] = 0xff;
                         a6.bytes[11] = 0xff;
                         @memcpy(a6.bytes[12..16], ip.bytes[0..4]);

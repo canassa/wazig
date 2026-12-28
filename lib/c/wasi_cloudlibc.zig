@@ -5,6 +5,10 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const wasi = std.os.wasi;
+const p2 = wasi.p2;
+const p2_sockets = if (builtin.os.tag == .wasip2) @import("wasi_p2_sockets.zig") else struct {
+    const installed: ?*const p2.SocketOps = null;
+};
 const symbol = @import("../c.zig").symbol;
 extern "c" fn __wasilibc_unlinkat(fd: c_int, path: [*:0]const u8) c_int;
 extern "c" fn __wasilibc_rmdirat(fd: c_int, path: [*:0]const u8) c_int;
@@ -120,7 +124,7 @@ comptime {
         symbol(&futimensWasi, "futimens");
         symbol(&mkdiratWasi, "__wasilibc_nocwd_mkdirat_nomode");
         symbol(&utimensatWasi, "__wasilibc_nocwd_utimensat");
-        if (builtin.os.tag != .wasip3) {
+        if (builtin.os.tag != .wasip2 and builtin.os.tag != .wasip3) {
             symbol(&recvWasi, "recv");
             symbol(&sendWasi, "send");
             symbol(&shutdownWasi, "shutdown");
@@ -161,6 +165,34 @@ fn setErrno(e: E) void {
     std.c._errno().* = @backingInt(e);
 }
 
+inline fn socketOps(fd: c_int) ?*const p2.SocketOps {
+    if (comptime builtin.os.tag != .wasip2) return null;
+    const ops = p2_sockets.installed orelse return null;
+    return if (ops.is_socket(fd)) ops else null;
+}
+
+inline fn socketRead(ops: *const p2.SocketOps, fd: c_int, iovs: [*]const wasi.iovec_t, iovs_len: usize) isize {
+    var nread: usize = 0;
+    const result = ops.read(fd, iovs, iovs_len, &nread);
+    if (result == .SUCCESS) return @intCast(nread);
+    setErrno(result);
+    return -1;
+}
+
+inline fn socketWrite(ops: *const p2.SocketOps, fd: c_int, iovs: [*]const wasi.ciovec_t, iovs_len: usize) isize {
+    var nwritten: usize = 0;
+    const result = ops.write(fd, iovs, iovs_len, &nwritten);
+    if (result == .SUCCESS) return @intCast(nwritten);
+    setErrno(result);
+    return -1;
+}
+
+fn rejectSocketDirectoryFd(fd: c_int) bool {
+    if (socketOps(fd) == null) return false;
+    setErrno(.NOTDIR);
+    return true;
+}
+
 fn cStrLen(s: [*]const u8) usize {
     var n: usize = 0;
     while (s[n] != 0) : (n += 1) {}
@@ -168,6 +200,7 @@ fn cStrLen(s: [*]const u8) usize {
 }
 
 fn readWasi(fd: c_int, buf: [*]u8, nbyte: usize) callconv(.c) isize {
+    if (socketOps(fd)) |ops| return socketRead(ops, fd, @ptrCast(&wasi.iovec_t{ .base = buf, .len = nbyte }), 1);
     var nread: usize = 0;
     const iov = wasi.iovec_t{ .base = buf, .len = nbyte };
     switch (wasi.fd_read(@intCast(fd), @ptrCast(&iov), 1, &nread)) {
@@ -184,6 +217,7 @@ fn readWasi(fd: c_int, buf: [*]u8, nbyte: usize) callconv(.c) isize {
 }
 
 fn writeWasi(fd: c_int, buf: [*]const u8, nbyte: usize) callconv(.c) isize {
+    if (socketOps(fd)) |ops| return socketWrite(ops, fd, @ptrCast(&wasi.ciovec_t{ .base = buf, .len = nbyte }), 1);
     var nwritten: usize = 0;
     const iov = wasi.ciovec_t{ .base = buf, .len = nbyte };
     switch (wasi.fd_write(@intCast(fd), @ptrCast(&iov), 1, &nwritten)) {
@@ -200,6 +234,10 @@ fn writeWasi(fd: c_int, buf: [*]const u8, nbyte: usize) callconv(.c) isize {
 }
 
 fn lseekWasi(fd: c_int, offset: i64, whence: c_int) callconv(.c) i64 {
+    if (socketOps(fd) != null) {
+        setErrno(.SPIPE);
+        return -1;
+    }
     var new_offset: wasi.filesize_t = 0;
     switch (wasi.fd_seek(@intCast(fd), offset, @fromBackingInt(@intCast(@as(u8, @intCast(whence)))), &new_offset)) {
         .SUCCESS => return @intCast(new_offset),
@@ -215,6 +253,10 @@ fn lseekWasi(fd: c_int, offset: i64, whence: c_int) callconv(.c) i64 {
 }
 
 fn fdatasyncWasi(fd: c_int) callconv(.c) c_int {
+    if (socketOps(fd) != null) {
+        setErrno(.INVAL);
+        return -1;
+    }
     switch (wasi.fd_datasync(@intCast(fd))) {
         .SUCCESS => return 0,
         .NOTCAPABLE => {
@@ -229,6 +271,10 @@ fn fdatasyncWasi(fd: c_int) callconv(.c) c_int {
 }
 
 fn fsyncWasi(fd: c_int) callconv(.c) c_int {
+    if (socketOps(fd) != null) {
+        setErrno(.INVAL);
+        return -1;
+    }
     switch (wasi.fd_sync(@intCast(fd))) {
         .SUCCESS => return 0,
         .NOTCAPABLE => {
@@ -243,6 +289,10 @@ fn fsyncWasi(fd: c_int) callconv(.c) c_int {
 }
 
 fn ftruncateWasi(fd: c_int, length: i64) callconv(.c) c_int {
+    if (socketOps(fd) != null) {
+        setErrno(.INVAL);
+        return -1;
+    }
     if (length < 0) {
         setErrno(.INVAL);
         return -1;
@@ -257,6 +307,10 @@ fn ftruncateWasi(fd: c_int, length: i64) callconv(.c) c_int {
 }
 
 fn preadWasi(fd: c_int, buf: [*]u8, nbyte: usize, offset: i64) callconv(.c) isize {
+    if (socketOps(fd) != null) {
+        setErrno(.SPIPE);
+        return -1;
+    }
     if (offset < 0) {
         setErrno(.INVAL);
         return -1;
@@ -285,6 +339,10 @@ fn preadWasi(fd: c_int, buf: [*]u8, nbyte: usize, offset: i64) callconv(.c) isiz
 }
 
 fn pwriteWasi(fd: c_int, buf: [*]const u8, nbyte: usize, offset: i64) callconv(.c) isize {
+    if (socketOps(fd) != null) {
+        setErrno(.SPIPE);
+        return -1;
+    }
     if (offset < 0) {
         setErrno(.INVAL);
         return -1;
@@ -313,6 +371,7 @@ fn pwriteWasi(fd: c_int, buf: [*]const u8, nbyte: usize, offset: i64) callconv(.
 }
 
 fn readlinkatWasi(fd: c_int, path: [*]const u8, buf: [*]u8, bufsize: usize) callconv(.c) isize {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const path_len = cStrLen(path);
     var bufused: usize = 0;
     switch (wasi.path_readlink(@intCast(fd), path, path_len, buf, bufsize, &bufused)) {
@@ -325,6 +384,7 @@ fn readlinkatWasi(fd: c_int, path: [*]const u8, buf: [*]u8, bufsize: usize) call
 }
 
 fn linkatWasi(fd1: c_int, path1: [*]const u8, fd2: c_int, path2: [*]const u8, flag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd1) or rejectSocketDirectoryFd(fd2)) return -1;
     const AT_SYMLINK_FOLLOW = 0x2;
     const path1_len = cStrLen(path1);
     const path2_len = cStrLen(path2);
@@ -341,6 +401,7 @@ fn linkatWasi(fd1: c_int, path1: [*]const u8, fd2: c_int, path2: [*]const u8, fl
 }
 
 fn symlinkatWasi(path1: [*]const u8, fd: c_int, path2: [*]const u8) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const path1_len = cStrLen(path1);
     const path2_len = cStrLen(path2);
     switch (wasi.path_symlink(path1, path1_len, @intCast(fd), path2, path2_len)) {
@@ -353,6 +414,7 @@ fn symlinkatWasi(path1: [*]const u8, fd: c_int, path2: [*]const u8) callconv(.c)
 }
 
 fn faccessatWasi(fd: c_int, path: [*]const u8, amode: c_int, flag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const F_OK = 0;
     const R_OK = 4;
     const W_OK = 2;
@@ -408,6 +470,7 @@ fn faccessatWasi(fd: c_int, path: [*]const u8, amode: c_int, flag: c_int) callco
 }
 
 fn unlinkatWasi(fd: c_int, path: [*:0]const u8, flag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const AT_REMOVEDIR = 0x4;
     if ((flag & AT_REMOVEDIR) != 0)
         return __wasilibc_rmdirat(fd, path);
@@ -452,7 +515,7 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
         F_SETFD => return 0,
         F_GETFL => {
             var fds: wasi.fdstat_t = undefined;
-            switch (wasi.fd_fdstat_get(@intCast(fd), &fds)) {
+            switch (if (socketOps(fd)) |ops| ops.fdstat_get(fd, &fds) else wasi.fd_fdstat_get(@intCast(fd), &fds)) {
                 .SUCCESS => {},
                 else => |e| {
                     setErrno(e);
@@ -478,7 +541,7 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
             const flags_arg = @cVaArg(&ap, c_int);
             @cVaEnd(&ap);
             const fs_flags: wasi.fdflags_t = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(flags_arg)) & 0xfff)));
-            switch (wasi.fd_fdstat_set_flags(@intCast(fd), fs_flags)) {
+            switch (if (socketOps(fd)) |ops| ops.fdstat_set_flags(fd, fs_flags) else wasi.fd_fdstat_set_flags(@intCast(fd), fs_flags)) {
                 .SUCCESS => return 0,
                 else => |e| {
                     setErrno(e);
@@ -499,6 +562,7 @@ fn fcntlWasi(fd: c_int, cmd: c_int, ...) callconv(.c) c_int {
 }
 
 fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const O_ACCMODE = 0x1c000000;
     const O_WRONLY = 0x10000000;
     const O_RDWR = 0x14000000;
@@ -585,16 +649,19 @@ fn openatWasi(fd: c_int, path: [*]const u8, oflag: c_int) callconv(.c) c_int {
 }
 
 fn posixFadviseWasi(fd: c_int, offset: i64, len: i64, advice: c_int) callconv(.c) c_int {
+    if (socketOps(fd) != null) return @backingInt(E.SPIPE);
     if (offset < 0 or len < 0) return @backingInt(E.INVAL);
     return @backingInt(wasi.fd_advise(@intCast(fd), @intCast(offset), @intCast(len), @fromBackingInt(@intCast(@as(u8, @intCast(advice))))));
 }
 
 fn posixFallocateWasi(fd: c_int, offset: i64, len: i64) callconv(.c) c_int {
+    if (socketOps(fd) != null) return @backingInt(E.SPIPE);
     if (offset < 0 or len < 0) return @backingInt(E.INVAL);
     return @backingInt(wasi.fd_allocate(@intCast(fd), @intCast(offset), @intCast(len)));
 }
 
 fn readvWasi(fd: c_int, iov: [*]const wasi.iovec_t, iovcnt: c_int) callconv(.c) isize {
+    if (iovcnt >= 0) if (socketOps(fd)) |ops| return socketRead(ops, fd, iov, @intCast(iovcnt));
     if (iovcnt < 0) {
         setErrno(.INVAL);
         return -1;
@@ -610,6 +677,7 @@ fn readvWasi(fd: c_int, iov: [*]const wasi.iovec_t, iovcnt: c_int) callconv(.c) 
 }
 
 fn writevWasi(fd: c_int, iov: [*]const wasi.ciovec_t, iovcnt: c_int) callconv(.c) isize {
+    if (iovcnt >= 0) if (socketOps(fd)) |ops| return socketWrite(ops, fd, iov, @intCast(iovcnt));
     if (iovcnt < 0) {
         setErrno(.INVAL);
         return -1;
@@ -625,6 +693,10 @@ fn writevWasi(fd: c_int, iov: [*]const wasi.ciovec_t, iovcnt: c_int) callconv(.c
 }
 
 fn preadvWasi(fd: c_int, iov: [*]const wasi.iovec_t, iovcnt: c_int, offset: i64) callconv(.c) isize {
+    if (socketOps(fd) != null) {
+        setErrno(.SPIPE);
+        return -1;
+    }
     if (iovcnt < 0 or offset < 0) {
         setErrno(.INVAL);
         return -1;
@@ -640,6 +712,10 @@ fn preadvWasi(fd: c_int, iov: [*]const wasi.iovec_t, iovcnt: c_int, offset: i64)
 }
 
 fn pwritevWasi(fd: c_int, iov: [*]const wasi.ciovec_t, iovcnt: c_int, offset: i64) callconv(.c) isize {
+    if (socketOps(fd) != null) {
+        setErrno(.SPIPE);
+        return -1;
+    }
     if (iovcnt < 0 or offset < 0) {
         setErrno(.INVAL);
         return -1;
@@ -656,7 +732,7 @@ fn pwritevWasi(fd: c_int, iov: [*]const wasi.ciovec_t, iovcnt: c_int, offset: i6
 
 fn fstatWasi(fd: c_int, buf: *std.c.Stat) callconv(.c) c_int {
     var internal_stat: wasi.filestat_t = undefined;
-    switch (wasi.fd_filestat_get(@intCast(fd), &internal_stat)) {
+    switch (if (socketOps(fd)) |ops| ops.filestat_get(fd, &internal_stat) else wasi.fd_filestat_get(@intCast(fd), &internal_stat)) {
         .SUCCESS => {
             buf.* = std.c.Stat.fromFilestat(internal_stat);
             return 0;
@@ -669,6 +745,7 @@ fn fstatWasi(fd: c_int, buf: *std.c.Stat) callconv(.c) c_int {
 }
 
 fn fstatatWasi(fd: c_int, path: [*]const u8, buf: *std.c.Stat, flag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const AT_SYMLINK_NOFOLLOW = 0x1;
     const path_len = cStrLen(path);
     var lookup_flags = wasi.lookupflags_t{};
@@ -689,6 +766,10 @@ fn fstatatWasi(fd: c_int, path: [*]const u8, buf: *std.c.Stat, flag: c_int) call
 }
 
 fn futimensWasi(fd: c_int, times: ?[*]const std.c.timespec) callconv(.c) c_int {
+    if (socketOps(fd) != null) {
+        setErrno(.INVAL);
+        return -1;
+    }
     var st_atim: wasi.timestamp_t = 0;
     var st_mtim: wasi.timestamp_t = 0;
     var flags = wasi.fstflags_t{};
@@ -712,6 +793,7 @@ fn futimensWasi(fd: c_int, times: ?[*]const std.c.timespec) callconv(.c) c_int {
 }
 
 fn mkdiratWasi(fd: c_int, path: [*]const u8) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     const path_len = cStrLen(path);
     switch (wasi.path_create_directory(@intCast(fd), path, path_len)) {
         .SUCCESS => return 0,
@@ -723,6 +805,7 @@ fn mkdiratWasi(fd: c_int, path: [*]const u8) callconv(.c) c_int {
 }
 
 fn utimensatWasi(fd: c_int, path: [*]const u8, times: ?[*]const std.c.timespec, flag: c_int) callconv(.c) c_int {
+    if (rejectSocketDirectoryFd(fd)) return -1;
     var st_atim: wasi.timestamp_t = 0;
     var st_mtim: wasi.timestamp_t = 0;
     var flags = wasi.fstflags_t{};
@@ -757,10 +840,7 @@ fn recvWasi(socket: c_int, buffer: [*]u8, length: usize, flags_arg: c_int) callc
         setErrno(.OPNOTSUPP);
         return -1;
     }
-    // On Preview 2, the C constants differ from the flags of WASI.
-    var ri_flags: wasi.riflags_t = 0;
-    if ((flags_arg & MSG.PEEK) != 0) ri_flags |= wasi.SOCK.RECV_PEEK;
-    if ((flags_arg & MSG.WAITALL) != 0) ri_flags |= wasi.SOCK.RECV_WAITALL;
+    const ri_flags: wasi.riflags_t = @intCast(flags_arg);
 
     var iov = wasi.iovec_t{ .base = buffer, .len = length };
     var ro_datalen: usize = 0;
@@ -1070,6 +1150,7 @@ fn closedirWasi(dirp: *DIR) callconv(.c) c_int {
 }
 
 fn fdopendirWasi(fd: c_int) callconv(.c) ?*DIR {
+    if (rejectSocketDirectoryFd(fd)) return null;
     const dirp: *DIR = @ptrCast(@alignCast(c_malloc(@sizeOf(DIR)) orelse return null));
     dirp.buffer = c_malloc(DIRENT_DEFAULT_BUFFER_SIZE) orelse {
         c_free(@ptrCast(dirp));
@@ -1362,7 +1443,23 @@ fn scandiratFree(dirents: ?[*]*anyopaque, count: usize) void {
 }
 
 fn pollWasi(fds: ?[*]PollFd, nfds: usize, timeout: c_int) callconv(.c) c_int {
+    if (comptime builtin.os.tag == .wasip2) {
+        if (p2_sockets.installed) |ops| {
+            if (fds) |poll_fds| for (poll_fds[0..nfds]) |pollfd| {
+                if (pollfd.fd >= 0 and ops.is_socket(pollfd.fd))
+                    return ops.poll(@ptrCast(poll_fds), nfds, timeout, &pollAdapter, &adapterFdstat);
+            };
+        }
+    }
     return pollWasiP1(fds, nfds, timeout);
+}
+
+fn pollAdapter(fds_opt: ?[*]p2.SocketPollFd, nfds: usize, timeout: c_int) callconv(.c) c_int {
+    return pollWasiP1(if (fds_opt) |fds| @ptrCast(fds) else null, nfds, timeout);
+}
+
+fn adapterFdstat(fd: wasi.fd_t, stat: *wasi.fdstat_t) callconv(.c) wasi.errno_t {
+    return wasi.fd_fdstat_get(fd, stat);
 }
 
 /// Declared in `wasi/poll-waitables.h`.
@@ -1542,6 +1639,23 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
     return retval;
 }
 
+/// Whether `select` handles error sets, closed descriptors, and failed connections as POSIX
+/// describes. On Preview 2, that is so as soon as the program uses sockets.
+inline fn selectIsComplete() bool {
+    return switch (builtin.os.tag) {
+        .wasip3 => true,
+        .wasip2 => p2_sockets.installed != null,
+        else => false,
+    };
+}
+
+fn descriptorIsOpen(fd: c_int) bool {
+    if (comptime builtin.os.tag == .wasip3) return wasi.p3.fdPollErrorStatus(fd).valid;
+    if (socketOps(fd) != null) return true;
+    var stat: wasi.fdstat_t = undefined;
+    return wasi.fd_fdstat_get(fd, &stat) == .SUCCESS;
+}
+
 fn pselectWasi(
     nfds: c_int,
     readfds: ?*FdSet,
@@ -1555,7 +1669,8 @@ fn pselectWasi(
         return -1;
     }
 
-    if (builtin.os.tag != .wasip3) {
+    const complete = selectIsComplete();
+    if (!complete) {
         if (errorfds) |ef| {
             if (ef.__nfds > 0) {
                 setErrno(.NOSYS);
@@ -1572,9 +1687,9 @@ fn pselectWasi(
     const wrs = writefds orelse &empty2;
     const ers = errorfds orelse &empty3;
 
-    if (builtin.os.tag == .wasip3) {
+    if (complete) {
         for (ers.__fds[0..ers.__nfds]) |fd| {
-            if (fd < nfds and !std.os.wasi.p3.fdPollErrorStatus(fd).valid) {
+            if (fd < nfds and !descriptorIsOpen(fd)) {
                 setErrno(.BADF);
                 return -1;
             }
@@ -1615,13 +1730,13 @@ fn pselectWasi(
             return -1;
         }
         if (ts.tv_sec < 0) {
-            if (builtin.os.tag == .wasip3) {
+            if (complete) {
                 setErrno(.INVAL);
                 return -1;
             }
             poll_timeout = 0;
         } else {
-            // Convert to milliseconds with clamping (rounding positive sub-ms timeouts up on wasip3).
+            // Convert to milliseconds with clamping (rounding positive sub-ms timeouts up if `complete`).
             const sec: u64 = @intCast(ts.tv_sec);
             const mul_result = @mulWithOverflow(sec, NSEC_PER_SEC);
             if (mul_result[1] != 0) {
@@ -1632,7 +1747,7 @@ fn pselectWasi(
                     poll_timeout = std.math.maxInt(c_int);
                 } else {
                     const total_ns = add_result[0];
-                    const ms = if (builtin.os.tag == .wasip3 and total_ns > 0)
+                    const ms = if (complete and total_ns > 0)
                         (total_ns +| 999_999) / 1_000_000
                     else
                         total_ns / 1_000_000;
@@ -1650,7 +1765,7 @@ fn pselectWasi(
     if (pollWasi(if (poll_nfds > 0) poll_fds else null, poll_nfds, poll_timeout) < 0)
         return -1;
 
-    if (builtin.os.tag == .wasip3) {
+    if (complete) {
         for (0..poll_nfds) |i| {
             if (poll_fds[i].revents & POLLNVAL != 0) {
                 setErrno(.BADF);
@@ -1662,16 +1777,16 @@ fn pselectWasi(
     // Clear and rebuild fd sets.
     rds.__nfds = 0;
     wrs.__nfds = 0;
-    if (builtin.os.tag == .wasip3) ers.__nfds = 0;
+    if (complete) ers.__nfds = 0;
     for (0..wr_start) |i| {
-        const mask = if (builtin.os.tag == .wasip3) (POLLRDNORM | POLLHUP | POLLERR) else POLLRDNORM;
+        const mask = if (complete) POLLRDNORM | POLLHUP | POLLERR else POLLRDNORM;
         if (poll_fds[i].revents & mask != 0) {
             rds.__fds[rds.__nfds] = poll_fds[i].fd;
             rds.__nfds += 1;
         }
     }
     for (wr_start..poll_nfds) |i| {
-        const mask = if (builtin.os.tag == .wasip3) (POLLWRNORM | POLLHUP | POLLERR) else POLLWRNORM;
+        const mask = if (complete) POLLWRNORM | POLLHUP | POLLERR else POLLWRNORM;
         if (poll_fds[i].revents & mask != 0) {
             wrs.__fds[wrs.__nfds] = poll_fds[i].fd;
             wrs.__nfds += 1;
@@ -1704,6 +1819,11 @@ fn selectWasi(
 }
 
 fn ioctlWasi(fildes: c_int, request: c_int, ...) callconv(.c) c_int {
+    if (socketOps(fildes)) |ops| {
+        var ap = @cVaStart();
+        defer @cVaEnd(&ap);
+        return ops.ioctl(fildes, request, @cVaArg(&ap, *c_int));
+    }
     switch (request) {
         FIONREAD => {
             // Poll to determine bytes available for reading.

@@ -7,7 +7,7 @@
 #include_next <sys/socket.h>
 
 // wasi-libc does not have these.
-#ifdef __wasip3__
+#ifndef __wasip1__
 #ifdef __cplusplus
 extern "C" {
 #endif

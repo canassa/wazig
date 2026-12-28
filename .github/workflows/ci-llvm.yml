@@ -20,6 +20,7 @@ on:
       - test/behavior/**
       - test/incremental/**
       - test/standalone/wasi_libc/**
+      - test/standalone/wasi_sockets/**
       - test/standalone/wasi_cxx_no_exceptions/**
       - test/standalone/wasm_cc_linker/**
       - test/standalone/wasm_cxx_exceptions/**
@@ -86,6 +87,7 @@ jobs:
         run: |
           zig="$RUNNER_TEMP/stage3/bin/zig"
           for name in \
+            wasi_sockets \
             wasi_libc wasm_cc_linker wasm_cxx_exceptions wasm_cxx_thread_local wasm_cxx_weak \
             wasm_link_order wasm_linker_tags wasm_llvm_code wasm_memory_limits wasm_object_got \
             wasm_optimizer_large_locals wasm_table_base

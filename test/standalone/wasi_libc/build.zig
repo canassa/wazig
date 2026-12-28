@@ -62,22 +62,21 @@ pub fn build(b: *std.Build) void {
     @import("headers.zig").addTests(b, link_step);
     run_step.dependOn(link_step);
 
-    for ([_]std.Target.Os.Tag{ .wasi, .wasip2 }) |os_tag| {
-        const exe = b.addExecutable(.{
-            .name = b.fmt("recv-flags-{t}", .{os_tag}),
-            .root_module = b.createModule(.{
-                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        exe.root_module.addCSourceFile(.{ .file = b.path("recv_flags.c") });
-        link_step.dependOn(&exe.step);
+    // `wasi_sockets` tests the flags on Preview 2 and 3.
+    const recv_flags = b.addExecutable(.{
+        .name = "recv-flags",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    recv_flags.root_module.addCSourceFile(.{ .file = b.path("recv_flags.c") });
+    link_step.dependOn(&recv_flags.step);
 
-        const run = b.addRunArtifact(exe);
-        run.expectStdOutEqual("ok\n");
-        run_step.dependOn(&run.step);
-    }
+    const run_recv_flags = b.addRunArtifact(recv_flags);
+    run_recv_flags.expectStdOutEqual("ok\n");
+    run_step.dependOn(&run_recv_flags.step);
 
     const waitables = b.addExecutable(.{
         .name = "poll-waitables",
@@ -94,20 +93,33 @@ pub fn build(b: *std.Build) void {
     run_waitables.expectStdOutEqual("ok\n");
     run_step.dependOn(&run_waitables.step);
 
-    const getsockopt = b.addExecutable(.{
-        .name = "getsockopt",
-        .root_module = b.createModule(.{
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
-    link_step.dependOn(&getsockopt.step);
+    for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
+        const getsockopt = b.addExecutable(.{
+            .name = b.fmt("getsockopt-{t}", .{os_tag}),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        getsockopt.root_module.addCSourceFile(.{ .file = b.path("getsockopt.c") });
+        link_step.dependOn(&getsockopt.step);
 
-    const run_getsockopt = addRunPreview3(b, getsockopt, null);
-    run_getsockopt.expectStdOutEqual("ok\n");
-    run_step.dependOn(&run_getsockopt.step);
+        const run_getsockopt = if (os_tag == .wasip3) run: {
+            break :run addRunPreview3(b, getsockopt, null);
+        } else run: {
+            const run = b.addSystemCommand(&.{
+                "wasmtime",
+                "run",
+                "-S",
+                "inherit-network=y,allow-ip-name-lookup=y,tcp=y,udp=y",
+            });
+            run.addArtifactArg(getsockopt);
+            break :run run;
+        };
+        run_getsockopt.expectStdOutEqual("ok\n");
+        run_step.dependOn(&run_getsockopt.step);
+    }
 }
 
 /// `-fwasmtime` does not pass the flags that Preview 3 components need.
