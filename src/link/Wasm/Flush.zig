@@ -4,6 +4,7 @@
 const Flush = @This();
 const Wasm = @import("../Wasm.zig");
 const Object = @import("Object.zig");
+const CustomSections = @import("CustomSections.zig");
 const Compilation = @import("../../Compilation.zig");
 const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
@@ -65,6 +66,10 @@ enum_tag_name_table: std.array_hash_map.Auto(InternPool.Index, u32) = .empty,
 code_relocs: std.ArrayList(Relocation) = .empty,
 data_relocs: std.ArrayList(Relocation) = .empty,
 
+custom_sections: CustomSections = .{},
+/// Functions with more locals than engines accept. `compactLargeFunctions` changes their code.
+large_functions: std.ArrayList(Wasm.FunctionIndex) = .empty,
+
 /// For debug purposes only.
 memory_layout_finished: bool = false,
 
@@ -124,7 +129,7 @@ const FunctionSymbolIndex = enum(u32) {
 };
 
 /// Index into SYMTAB_DATA.
-const DataSymbolIndex = enum(u32) {
+pub const DataSymbolIndex = enum(u32) {
     _,
 
     fn fromOutputDataIndex(i: Wasm.OutputDataIndex) DataSymbolIndex {
@@ -148,12 +153,17 @@ const DataSymbolIndex = enum(u32) {
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String) DataSymbolIndex {
+        return fromSymbolNameOptional(wasm, name).?;
+    }
+
+    pub fn fromSymbolNameOptional(wasm: *const Wasm, name: String) ?DataSymbolIndex {
         const f = &wasm.flush_buffer;
         if (f.data_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
         if (f.data_exports.getIndex(name)) |i| return @fromBackingInt(@intCast(
             f.data_imports.entries.len + wasm.datas.entries.len + i,
         ));
-        return fromOutputDataIndex(.fromSymbolName(wasm, name));
+        const resolution = wasm.dataResolutionByName(name) orelse return null;
+        return fromOutputDataIndex(Wasm.OutputDataIndex.fromResolution(wasm, resolution) orelse return null);
     }
 };
 
@@ -186,12 +196,23 @@ const IndirectFunctionTableIndex = enum(u32) {
     }
 };
 
-const SymbolTableOffsets = struct {
+/// The index of the first symbol of each kind.
+pub const SymbolTableOffsets = struct {
     function: u32,
     data: u32,
     global: u32,
     tag: u32,
+    section: u32,
     table: u32,
+
+    pub const zero: SymbolTableOffsets = .{
+        .function = 0,
+        .data = 0,
+        .global = 0,
+        .tag = 0,
+        .section = 0,
+        .table = 0,
+    };
 };
 
 const FunctionExportSymbol = struct {
@@ -248,6 +269,7 @@ pub fn clear(f: *Flush) void {
     f.enum_tag_name_table.clearRetainingCapacity();
     f.code_relocs.clearRetainingCapacity();
     f.data_relocs.clearRetainingCapacity();
+    f.large_functions.clearRetainingCapacity();
     f.memory_layout_finished = false;
     f.virtual_addrs = undefined;
 }
@@ -275,6 +297,8 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.enum_tag_name_table.deinit(gpa);
     f.code_relocs.deinit(gpa);
     f.data_relocs.deinit(gpa);
+    f.custom_sections.deinit(gpa);
+    f.large_functions.deinit(gpa);
     f.* = undefined;
 }
 
@@ -880,6 +904,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         var primary_names: std.StringHashMapUnmanaged(void) = .empty;
         defer primary_names.deinit(gpa);
         for (wasm.functions.keys()) |resolution| {
+            // A local function can have the same name as a global one.
+            if (resolution.flags(wasm).binding == .local) continue;
             if (resolution.name(wasm)) |name| try primary_names.put(gpa, name, {});
         }
         for (wasm.object_function_imports.keys(), wasm.object_function_imports.values()) |name, import| {
@@ -1838,12 +1864,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
 
     // Code section.
-    var has_too_many_locals = false;
     if (functions_len != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(functions_len));
 
-        for (wasm.functions.keys()) |resolution| switch (resolution.unpack(wasm)) {
+        for (wasm.functions.keys(), 0..) |resolution, function_index| switch (resolution.unpack(wasm)) {
             .unresolved => unreachable,
             .__wasm_apply_global_tls_relocs => {
                 // No global holds the address of a thread-local variable.
@@ -1877,7 +1902,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const code = ptr.code.slice(wasm);
                 const params_len = ptr.type_index.ptr(wasm).params.slice(wasm).len;
                 if (params_len + localsLen(code) > Wasm.component.Optimizer.max_function_locals) {
-                    has_too_many_locals = true;
+                    try f.large_functions.append(gpa, @fromBackingInt(@intCast(function_index)));
                 }
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
@@ -2146,7 +2171,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    f.custom_sections.clear(gpa);
+    if (!wasm.base.isStaticLib()) try f.custom_sections.collect(wasm);
+
     if (is_obj) {
+        const first_custom_section = section_index;
+        try f.custom_sections.write(wasm, binary_bytes, &.{});
+
         var symbol_table_offsets: SymbolTableOffsets = undefined;
         {
             const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
@@ -2197,6 +2228,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.data_imports.entries.len + wasm.datas.entries.len + f.data_exports.entries.len +
                         f.global_imports.entries.len + wasm.globals.entries.len +
                         f.tag_imports.entries.len + wasm.tags.entries.len +
+                        f.custom_sections.sections.entries.len +
                         wasm.table_imports.entries.len + wasm.tables.entries.len,
                 );
                 try appendLeb128(gpa, binary_bytes, total_symbols);
@@ -2319,15 +2351,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 // SYMTAB_GLOBAL
                 {
                     symbol_table_offsets.global = symbol_count;
-                    for (f.global_imports.values(), 0..) |i, global_index| {
+                    for (f.global_imports.keys(), f.global_imports.values(), 0..) |name, i, global_index| {
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.global));
                         const flags = i.flags(wasm);
                         assert(flags.undefined);
                         try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
                         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(global_index)));
-                        if (flags.explicit_name) {
-                            unreachable; // never set
-                        }
+                        if (flags.explicit_name) try appendName(gpa, binary_bytes, name.slice(wasm));
                         symbol_count += 1;
                     }
                     for (wasm.globals.keys(), f.global_imports.entries.len..) |resolution, global_index| {
@@ -2375,21 +2405,26 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
                 // SYMTAB_SECTION
                 {
-                    // TODO not parsed correctly yet
+                    symbol_table_offsets.section = symbol_count;
+                    const flags: Wasm.SymbolFlags = .{ .binding = .local };
+                    for (first_custom_section..first_custom_section + f.custom_sections.sections.count()) |section| {
+                        try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.section));
+                        try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(section)));
+                        symbol_count += 1;
+                    }
                 }
 
                 // SYMTAB_TABLE
                 {
                     symbol_table_offsets.table = symbol_count;
-                    for (wasm.table_imports.values(), 0..) |i, table_index| {
+                    for (wasm.table_imports.keys(), wasm.table_imports.values(), 0..) |name, i, table_index| {
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.table));
                         const flags = i.value(wasm).flags;
                         assert(flags.undefined);
                         try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
                         try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(table_index)));
-                        if (flags.explicit_name) {
-                            unreachable; // never set
-                        }
+                        if (flags.explicit_name) try appendName(gpa, binary_bytes, name.slice(wasm));
                         symbol_count += 1;
                     }
                     for (wasm.tables.keys(), wasm.table_imports.entries.len..) |resolution, table_index| {
@@ -2444,15 +2479,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             f.data_relocs.items,
             symbol_table_offsets,
         );
+        try f.custom_sections.writeRelocations(wasm, binary_bytes, first_custom_section, symbol_table_offsets);
     } else if (comp.config.debug_format != .strip) {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
-    // The optimizer is for the code of our own backend. LLVM has optimized its code already, and
-    // inlining more of it only makes the output larger. A compiler without LLVM uses our own
-    // backend for the C library and compiler-rt too.
-    const optimize = !build_options.have_llvm or (comp.zcu != null and !comp.config.use_llvm);
-    if (!is_obj and !wasm.base.isStaticLib() and (optimize or has_too_many_locals)) {
+    // The optimizer moves code, and removes functions.
+    const optimize = wasm.hasOptimizer() and
+        !f.custom_sections.has_indexes and !f.custom_sections.has_code_positions;
+    if (!is_obj and !wasm.base.isStaticLib() and (optimize or f.large_functions.items.len != 0)) {
         const Optimizer = Wasm.component.Optimizer;
         const result = if (optimize) Optimizer.optimize(gpa, binary_bytes.items, .{
             .custom_sections = .preserve,
@@ -2469,52 +2504,45 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             error.UnsupportedOpcode,
             error.CustomSectionsPresent,
             error.ComponentNotSupported,
-            => {},
+            => f.large_functions.clearRetainingCapacity(), // They did not change.
             error.InvalidInput,
             error.InvalidOutput,
             => |e| return diags.fail("failed to optimize core wasm module: {s}", .{@errorName(e)}),
         }
     }
-    if (!is_obj and !wasm.base.isStaticLib()) {
-        // This moves code, which is possible because we do not write debug information. It comes
-        // after the optimizer, whose passes were made for code that has the numbers of our backend.
+    if (!is_obj and !wasm.base.isStaticLib() and !f.custom_sections.has_code_positions) {
+        // This moves code. It comes after the optimizer, whose passes were made for code that has
+        // the numbers of our backend.
         const len = Wasm.component.binary.shorten.shortenNumbers(binary_bytes.items);
         binary_bytes.shrinkRetainingCapacity(len);
     }
 
-    if (comp.config.debug_format != .strip) {
-        // The build id must be computed on the main sections only,
-        // so we have to do it now, before the debug sections.
-        switch (wasm.base.build_id) {
-            .none => {},
-            .fast => {
-                var id: [16]u8 = undefined;
-                std.crypto.hash.sha3.TurboShake128(null).hash(binary_bytes.items, &id, .{});
-                var uuid: [36]u8 = undefined;
-                _ = try std.mem.print(&uuid, "{x}-{x}-{x}-{x}-{x}", .{
-                    id[0..4], id[4..6], id[6..8], id[8..10], id[10..],
-                });
-                try emitBuildIdSection(gpa, binary_bytes, &uuid);
-            },
-            .hexstring => |hs| {
-                var buffer: [32 * 2]u8 = undefined;
-                const str = std.mem.print(&buffer, "{x}", .{hs.toSlice()}) catch unreachable;
-                try emitBuildIdSection(gpa, binary_bytes, str);
-            },
-            else => |mode| {
-                var err = try diags.addErrorWithNotes(0);
-                try err.addMsg("build-id '{s}' is not supported for WebAssembly", .{@tagName(mode)});
-            },
-        }
+    if (!is_obj) try f.custom_sections.write(wasm, binary_bytes, f.large_functions.items);
 
-        var debug_bytes = std.array_list.Managed(u8).init(gpa);
-        defer debug_bytes.deinit();
+    if (comp.config.debug_format != .strip) try emitProducersSection(wasm, binary_bytes);
+    if (comp.config.debug_format != .strip or is_obj) try emitFeaturesSection(wasm, binary_bytes);
 
-        try emitProducerSection(gpa, binary_bytes);
-        try emitFeaturesSection(wasm, binary_bytes);
-    } else if (is_obj) {
-        try emitFeaturesSection(wasm, binary_bytes);
-    }
+    // An object has none, because a later link would join them.
+    if (!is_obj) switch (wasm.base.build_id) {
+        .none => {},
+        .fast => {
+            var id: [16]u8 = undefined;
+            std.crypto.hash.sha3.TurboShake128(null).hash(binary_bytes.items, &id, .{});
+            try emitBuildIdSection(gpa, binary_bytes, &makeUuid(5, id));
+        },
+        .uuid => {
+            var id: [16]u8 = undefined;
+            io.random(&id);
+            try emitBuildIdSection(gpa, binary_bytes, &makeUuid(4, id));
+        },
+        .sha1 => {
+            var id: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+            std.crypto.hash.Sha1.hash(binary_bytes.items, &id, .{});
+            try emitBuildIdSection(gpa, binary_bytes, &id);
+        },
+        .hexstring => |hs| try emitBuildIdSection(gpa, binary_bytes, hs.toSlice()),
+        .md5 => return diags.fail("build-id 'md5' is not supported for WebAssembly", .{}),
+    };
 
     // Finally, write the entire binary into the file.
     var file_writer = wasm.base.file.?.writer(io, &.{});
@@ -2892,104 +2920,138 @@ fn addExportName(
     gop.value_ptr.* = user;
 }
 
+/// Writes which CPU features the linked objects use, and those of the target if there is Zig code.
 fn emitFeaturesSection(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Allocator.Error!void {
-    const gpa = wasm.base.comp.gpa;
-    const target = &wasm.base.comp.root_mod.resolved_target.result;
-    const features = wasm.cpuFeatures();
-    const feature_count = features.count() + wasm.flush_buffer.other_features.entries.len;
-    if (feature_count == 0) return;
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const cpu = &comp.root_mod.resolved_target.result.cpu;
+    const Tag = Wasm.Feature.Tag;
+
+    var used: std.EnumSet(Tag) = .empty;
+    var disallowed: std.EnumSet(Tag) = .empty;
+    // Features that only newer compilers know.
+    var other_used: std.array_hash_map.Auto(String, void) = .empty;
+    defer other_used.deinit(gpa);
+    var other_disallowed: std.array_hash_map.Auto(String, void) = .empty;
+    defer other_disallowed.deinit(gpa);
+    if (comp.zcu != null) {
+        for (std.enums.values(std.Target.wasm.Feature)) |feature| {
+            if (cpu.has(.wasm, feature)) used.insert(.fromCpuFeature(feature));
+        }
+    }
+    for (wasm.linked_objects.items) |object| {
+        for (object.ptr(wasm).features.slice(wasm)) |feature| switch (feature.prefix) {
+            .invalid => unreachable,
+            .@"+", .@"=" => used.insert(feature.tag),
+            .@"-" => disallowed.insert(feature.tag),
+        };
+        for (object.ptr(wasm).linking.unknown_features.items) |feature| {
+            const names = if (feature.prefix == .@"-") &other_disallowed else &other_used;
+            try names.put(gpa, feature.name, {});
+        }
+    }
+    // Only the linker needs to know these.
+    if (!wasm.base.isRelocatable()) {
+        disallowed = .empty;
+        other_disallowed.clearRetainingCapacity();
+    }
+
+    const count: u32 = @intCast(used.count() + disallowed.count() + other_used.count() + other_disallowed.count());
+    if (count == 0) return;
 
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
-
-    const target_features = "target_features";
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(target_features.len)));
-    try binary_bytes.appendSlice(gpa, target_features);
-
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(feature_count)));
-
-    var safety_count = feature_count;
-    for (target.cpu.arch.allFeaturesList(), 0..) |*feature, i| {
-        if (!features.isEnabled(@intCast(i))) continue;
-        safety_count -= 1;
-
-        try appendLeb128(gpa, binary_bytes, @as(u32, '+'));
-        // Depends on llvm_name or Wasm.Feature.Tag for the hyphenated version that matches wasm tooling conventions.
-        const cpu_feature: std.Target.wasm.Feature = @fromBackingInt(@intCast(i));
-        const name = feature.llvm_name orelse @tagName(Wasm.Feature.Tag.fromCpuFeature(cpu_feature));
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-        try binary_bytes.appendSlice(gpa, name);
+    try appendName(gpa, binary_bytes, "target_features");
+    try appendLeb128(gpa, binary_bytes, count);
+    inline for (.{ '+', '-' }, .{ &used, &disallowed }, .{ &other_used, &other_disallowed }) |prefix, features, others| {
+        var it = features.iterator();
+        while (it.next()) |tag| {
+            try binary_bytes.append(gpa, prefix);
+            try appendName(gpa, binary_bytes, @tagName(tag));
+        }
+        for (others.keys()) |name| {
+            try binary_bytes.append(gpa, prefix);
+            try appendName(gpa, binary_bytes, name.slice(wasm));
+        }
     }
-    for (wasm.flush_buffer.other_features.keys()) |name_string| {
-        safety_count -= 1;
-        const name = name_string.slice(wasm);
-        try appendLeb128(gpa, binary_bytes, @as(u32, '+'));
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
-        try binary_bytes.appendSlice(gpa, name);
-    }
-    assert(safety_count == 0);
 }
 
+/// Sets the bits of a UUID that say what kind it is.
+fn makeUuid(version: u4, id: [16]u8) [16]u8 {
+    var uuid = id;
+    uuid[6] = @as(u8, version) << 4 | (uuid[6] & 0xf);
+    uuid[8] = 0x80 | (uuid[8] & 0x3f);
+    return uuid;
+}
+
+/// See https://github.com/WebAssembly/tool-conventions/blob/main/BuildId.md
 fn emitBuildIdSection(gpa: Allocator, binary_bytes: *ArrayList(u8), build_id: []const u8) !void {
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
-
-    const hdr_build_id = "build_id";
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(hdr_build_id.len)));
-    try binary_bytes.appendSlice(gpa, hdr_build_id);
-
-    try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_id.len)));
-    try binary_bytes.appendSlice(gpa, build_id);
+    try appendName(gpa, binary_bytes, "build_id");
+    try appendName(gpa, binary_bytes, build_id);
 }
 
-fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
+/// Writes which languages and tools made the linked objects, and that wazig linked them.
+fn emitProducersSection(wasm: *Wasm, binary_bytes: *ArrayList(u8)) !void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+
+    const Versions = std.array_hash_map.Auto(String, String);
+    var fields: std.array_hash_map.Auto(String, Versions) = .empty;
+    defer {
+        for (fields.values()) |*versions| versions.deinit(gpa);
+        fields.deinit(gpa);
+    }
+
+    const own: [2]Wasm.Producer = .{
+        .{
+            .field = try wasm.internString("processed-by"),
+            .name = try wasm.internString("wazig"),
+            .version = try wasm.internString(build_options.version),
+        },
+        .{
+            .field = try wasm.internString("language"),
+            .name = try wasm.internString("Zig"),
+            .version = try wasm.internString(build_options.zig_version),
+        },
+    };
+    // Of several versions, the first one counts.
+    for (own[0..if (comp.zcu == null) 1 else 2]) |producer| try addProducer(gpa, &fields, producer);
+    for (wasm.linked_objects.items) |object| {
+        const producers = object.ptr(wasm).producers;
+        for (wasm.object_producers.items[producers.off..][0..producers.len]) |producer| {
+            try addProducer(gpa, &fields, producer);
+        }
+    }
+
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
-
-    const producers = "producers";
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(producers.len)));
-    try binary_bytes.appendSlice(gpa, producers);
-
-    try appendLeb128(gpa, binary_bytes, @as(u32, 2)); // 2 fields: Language + processed-by
-
-    // language field
-    {
-        const language = "language";
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(language.len)));
-        try binary_bytes.appendSlice(gpa, language);
-
-        // field_value_count (TODO: Parse object files for producer sections to detect their language)
-        try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-
-        // versioned name
-        {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "Zig"
-            try binary_bytes.appendSlice(gpa, "Zig");
-
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.zig_version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.zig_version);
+    try appendName(gpa, binary_bytes, "producers");
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(fields.count())));
+    for (fields.keys(), fields.values()) |field, *versions| {
+        try appendName(gpa, binary_bytes, field.slice(wasm));
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(versions.count())));
+        for (versions.keys(), versions.values()) |name, version| {
+            try appendName(gpa, binary_bytes, name.slice(wasm));
+            try appendName(gpa, binary_bytes, version.slice(wasm));
         }
     }
+}
 
-    // processed-by field
-    {
-        const processed_by = "processed-by";
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(processed_by.len)));
-        try binary_bytes.appendSlice(gpa, processed_by);
+fn addProducer(
+    gpa: Allocator,
+    fields: *std.array_hash_map.Auto(String, std.array_hash_map.Auto(String, String)),
+    producer: Wasm.Producer,
+) Allocator.Error!void {
+    const versions = try fields.getOrPutValue(gpa, producer.field, .empty);
+    _ = try versions.value_ptr.getOrPutValue(gpa, producer.name, producer.version);
+}
 
-        // field_value_count (TODO: Parse object files for producer sections to detect other used tools)
-        try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-
-        // versioned name
-        {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 5)); // len of "wazig"
-            try binary_bytes.appendSlice(gpa, "wazig");
-
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.version);
-        }
-    }
+/// Appends bytes with their length before them.
+fn appendName(gpa: Allocator, binary_bytes: *ArrayList(u8), name: []const u8) Allocator.Error!void {
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
+    try binary_bytes.appendSlice(gpa, name);
 }
 
 fn splitSegmentName(name: []const u8) struct { []const u8, []const u8 } {
@@ -3266,12 +3328,11 @@ fn emitRelocSection(
                 const symbol_index: u32 = symbol_table_offsets.data + @backingInt(r.pointee.data);
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
-            .section_offset_i32 => unreachable, // `markRelocations` reports an error
+            // Only custom sections have these. See `CustomSections`.
+            .function_offset_i32, .function_offset_i64, .section_offset_i32 => unreachable,
             .type_index_leb => {
                 try appendLeb128(gpa, binary_bytes, @backingInt(r.pointee.type_index));
             },
-            .function_offset_i32,
-            .function_offset_i64,
             .function_index_leb,
             .function_index_i32,
             .table_index_sleb,
@@ -3283,7 +3344,7 @@ fn emitRelocSection(
             => {
                 const symbol_index: u32 = switch (r.pointee) {
                     .function => |function| symbol_table_offsets.function + @backingInt(function),
-                    .function_symbol => |name| functionSymbolTableIndex(wasm, symbol_table_offsets, name),
+                    .function_symbol => |name| functionSymbolTableIndex(wasm, symbol_table_offsets, name).?,
                     else => unreachable,
                 };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
@@ -3329,11 +3390,12 @@ fn emitRelocSection(
     }
 }
 
-fn functionSymbolTableIndex(
+/// Returns null if the output has no such symbol.
+pub fn functionSymbolTableIndex(
     wasm: *const Wasm,
     offsets: SymbolTableOffsets,
     name: String,
-) u32 {
+) ?u32 {
     const f = &wasm.flush_buffer;
     if (f.function_imports.getIndex(name)) |i| return offsets.function + @as(u32, @intCast(i));
     if (f.function_export_symbols.getIndex(name)) |i| {
@@ -3343,7 +3405,7 @@ fn functionSymbolTableIndex(
                 wasm.functions.entries.len + i,
         ));
     }
-    return offsets.function + @backingInt(Wasm.OutputFunctionIndex.fromSymbolName(wasm, name));
+    return offsets.function + @backingInt(Wasm.OutputFunctionIndex.fromSymbolNameOptional(wasm, name) orelse return null);
 }
 
 const FunctionCall = struct {
@@ -3643,12 +3705,6 @@ fn processRelocs(
                 .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
                 .addend = addend,
             }),
-            .function_offset_i32, .function_offset_i64 => out.appendAssumeCapacity(.{
-                .tag = if (tag == .function_offset_i32) .function_offset_i32 else .function_offset_i64,
-                .offset = rebased_offset,
-                .pointee = .{ .function = .fromObjectFunction(wasm, pointee.function) },
-                .addend = addend,
-            }),
             .table_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i32,
                 .offset = rebased_offset,
@@ -3693,12 +3749,6 @@ fn processRelocs(
                     .{ .function = .fromOutputFunctionIndex(target) }
                 else
                     .{ .function_symbol = pointee.symbol_name },
-                .addend = addend,
-            }),
-            .function_import_offset_i32, .function_import_offset_i64 => out.appendAssumeCapacity(.{
-                .tag = if (tag == .function_import_offset_i32) .function_offset_i32 else .function_offset_i64,
-                .offset = rebased_offset,
-                .pointee = .{ .function_symbol = pointee.symbol_name },
                 .addend = addend,
             }),
             .table_import_index_i32 => out.appendAssumeCapacity(.{
@@ -3872,8 +3922,6 @@ fn processRelocs(
                 .addend = addend,
             }),
 
-            .section_offset_i32 => unreachable, // `markRelocations` reports an error
-
             .table_number_leb => out.appendAssumeCapacity(.{
                 .tag = .table_number_leb,
                 .offset = rebased_offset,
@@ -3946,7 +3994,6 @@ fn applyRelocs(
         switch (tag) {
             .function_index_i32 => reloc_u32_function(sliced_code, .fromObjectFunction(wasm, pointee.function)),
             .function_index_leb => reloc_leb_function(sliced_code, .fromObjectFunction(wasm, pointee.function)),
-            .function_offset_i32, .function_offset_i64 => unreachable, // `markRelocations` reports an error
             .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
             .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunction(wasm, pointee.function), wasm),
             .table_index_rel_sleb => reloc_sleb_table_index_rel(sliced_code, .fromObjectFunction(wasm, pointee.function)),
@@ -3959,7 +4006,6 @@ fn applyRelocs(
                 sliced_code,
                 mismatchedCallTarget(wasm, object, pointee.symbol_name) orelse .fromSymbolName(wasm, pointee.symbol_name),
             ),
-            .function_import_offset_i32, .function_import_offset_i64 => unreachable, // same as above
             .table_import_index_i32 => reloc_u32_table_import(sliced_code, pointee.symbol_name, wasm),
             .table_import_index_i64 => reloc_u64_table_import(sliced_code, pointee.symbol_name, wasm),
             .table_import_index_rel_sleb => reloc_sleb_table_import_rel(sliced_code, pointee.symbol_name, wasm),
@@ -4024,8 +4070,6 @@ fn applyRelocs(
             .memory_addr_import_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_tls_sleb => reloc_sleb_addr(sliced_code, .fromSymbolNameTls(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_tls_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolNameTls(wasm, pointee.symbol_name, addend.*)),
-
-            .section_offset_i32 => unreachable, // same as above
 
             .table_number_leb => reloc_leb_table(sliced_code, .fromObjectTable(wasm, pointee.table)),
             .table_import_number_leb => reloc_leb_table(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
