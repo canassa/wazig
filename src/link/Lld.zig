@@ -822,7 +822,52 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
         }
 
         try spawnLld(comp, arena, argv.items);
+
+        // Windows only sets up the thread-local variables of a DLL if the DLL has an import table.
+        // With libc, it always has one.
+        if (is_dyn_lib and !comp.config.link_libc and target.os.tag == .windows and
+            try needsImportTable(gpa, io, full_out_path))
+        {
+            const lib_name = "ntdll";
+            if (!comp.windows_libs.contains(lib_name)) {
+                const path = if (comp.crt_files.get(lib_name ++ ".lib")) |crt_file|
+                    crt_file.full_object_path
+                else
+                    try mingw.buildImportLib(comp, lib_name, comp.link_prog_node);
+                try argv.append(try path.toString(arena));
+                // In case that an update uses it.
+                try comp.addLinkLib(lib_name);
+                comp.windows_libs_num_done = @intCast(comp.windows_libs.count());
+            }
+            try argv.append(if (target.cpu.arch == .x86) "-INCLUDE:__imp__NtClose@4" else "-INCLUDE:__imp_NtClose");
+            try spawnLld(comp, arena, argv.items);
+        }
     }
+}
+
+/// Returns whether a DLL has thread-local variables, but no import table.
+fn needsImportTable(gpa: Allocator, io: Io, dll_path: []const u8) !bool {
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, dll_path, gpa, .unlimited);
+    defer gpa.free(bytes);
+
+    const dll = try std.coff.Coff.init(bytes, false);
+    const directories = dll.getDataDirectories();
+    if (directories[@backingInt(std.coff.IMAGE.DIRECTORY_ENTRY.IMPORT)].virtual_address != 0) return false;
+    const tls_rva = directories[@backingInt(std.coff.IMAGE.DIRECTORY_ENTRY.TLS)].virtual_address;
+    if (tls_rva == 0) return false;
+    for (dll.getSectionHeaders()) |*section| {
+        if (tls_rva -% section.virtual_address >= section.virtual_size) continue;
+        const tls_directory = dll.getSectionData(section)[tls_rva - section.virtual_address ..];
+        return switch (dll.getOptionalHeader().magic) {
+            _ => unreachable,
+            inline else => |magic| {
+                const directory: *align(1) const std.coff.TlsDirectoryEntry(magic) = @ptrCast(tls_directory);
+                // Without such variables, the template only has the pointer `_tls_start`.
+                return directory.raw_data_end_va - directory.raw_data_start_va > @sizeOf(@TypeOf(directory.raw_data_start_va));
+            },
+        };
+    }
+    return false;
 }
 
 fn zcuExports(zcu: *Zcu, name: []const u8) Allocator.Error!bool {
@@ -2442,6 +2487,7 @@ const Zcu = @import("../Zcu.zig");
 const dev = @import("../dev.zig");
 const freebsd = @import("../libs/freebsd.zig");
 const glibc = @import("../libs/glibc.zig");
+const mingw = @import("../libs/mingw.zig");
 const netbsd = @import("../libs/netbsd.zig");
 const openbsd = @import("../libs/openbsd.zig");
 const wasm_component = @import("Wasm/component/root.zig");
