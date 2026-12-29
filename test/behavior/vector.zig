@@ -2769,10 +2769,52 @@ test "vectors in optionals, error unions and tuples after a function with the C 
     try S.check(8, f32);
     try S.check(8, f64);
     if (builtin.cpu.arch == .x86_64) try S.check(2, f128);
-    if (builtin.zig_backend == .stage2_aarch64) return; // https://github.com/wazig-dev/wazig/issues/290
     try S.check(3, bool);
     try S.check(8, bool);
     try S.check(32, bool);
+}
+
+test "operation on a vector of bool returned by a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime len: comptime_int) !void {
+            const Bits = @Int(.unsigned, len);
+            const V = @Vector(len, bool);
+            const static = struct {
+                noinline fn get(bits: *const Bits) callconv(.c) V {
+                    return @bitCast(bits.*);
+                }
+                noinline fn mask(bits: *const Bits, vector: V) callconv(.c) V {
+                    return get(bits) & vector;
+                }
+            };
+            const a: Bits = @truncate(0xb5c7d3a9_5a3c96f1_12345678_91827364);
+            const b: Bits = @truncate(0x9d3c5a71_e4b2860f_d3a9b5c7_96f15a3c);
+            try expectEqual(a & b, @as(Bits, @bitCast(static.mask(&a, @bitCast(b)))));
+        }
+    };
+    try S.check(7);
+    try S.check(8);
+    try S.check(24);
+    try S.check(64);
+    try S.check(128);
+}
+test "every element of a large vector of bool that depends on a condition" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn select(condition: bool, a: *const @Vector(192, bool), result: *[192]bool) void {
+            const vector = a.*;
+            result.* = if (condition) vector else @as(@Vector(192, bool), @splat(false));
+        }
+    };
+    const vector: @Vector(192, bool) = @bitCast(@as(u192, 0xb5c7d3a9_5a3c96f1_12345678_91827364_e4b2860f_9d3c5a71));
+    var result: [192]bool = undefined;
+    S.select(true, &vector, &result);
+    inline for (result, 0..) |element, i| try expect(element == vector[i]);
+    S.select(false, &vector, &result);
+    try expectEqual(@as([192]bool, @splat(false)), result);
 }
 
 test "vectors in different registers as arguments of a function with the C calling convention" {

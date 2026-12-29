@@ -248,7 +248,10 @@ pub const Index = enum(u32) {
     }
 
     pub fn hasRegisterRecursive(vi: Value.Index, isel: *Select) bool {
-        if (vi.register(isel)) |_| return true;
+        return vi.register(isel) != null or vi.hasRegisterInPart(isel);
+    }
+
+    fn hasRegisterInPart(vi: Value.Index, isel: *Select) bool {
         var part_it = vi.parts(isel);
         if (part_it.only() == null) while (part_it.next()) |part_vi| if (part_vi.hasRegisterRecursive(isel)) return true;
         return false;
@@ -1048,6 +1051,18 @@ pub const Index = enum(u32) {
         /// the definition is loaded from that slot: memory already holds it.
         store_home: bool = true,
     }) !?Register.Alias {
+        // Uses can have split a value that is defined as a whole, such as a float of which a part is
+        // read as an integer. These parts are extracted from the register of the definition.
+        const is_vector = def_vi.isVector(isel);
+        if (def_vi.size(isel) <= @as(u64, if (is_vector) 16 else 8) and def_vi.hasRegisterInPart(isel)) {
+            // The register is not reserved when this returns. That of a part is not used by another
+            // value that the caller defines at the same time.
+            const ra = def_vi.register(isel) orelse try def_vi.extractPartInPlace(isel, is_vector, 0) orelse
+                if (is_vector) try isel.allocVecReg() else try isel.allocIntReg();
+            try def_vi.liveIn(isel, ra, comptime &.initFill(.free));
+            try def_vi.spillReg(isel, ra, 0, comptime &.initFill(.free));
+            isel.live_registers.set(ra, def_vi);
+        }
         var vi = def_vi;
         var offset: i65 = 0;
         var def_ra: ?Register.Alias = null;
@@ -1088,17 +1103,13 @@ pub const Index = enum(u32) {
                     else
                         first_part_vi.register(isel) != null;
                     if (insert_first_part) part_it = vi.parts(isel);
+                    // Reserved until every part is inserted: a scratch register for
+                    // one part must not be the register that holds the others.
+                    live_vi.* = .allocating;
                     const first_part_ra = if (insert_first_part or first_part_value.flags.is_padding or
-                        first_part_vi.isVector(isel) == ra.isVector()) ra else first_part_ra: {
-                        live_vi.* = .allocating;
-                        break :first_part_ra if (first_part_vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
-                    };
-                    if (insert_first_part or first_part_value.flags.is_padding) {
-                        live_vi.* = .allocating;
-                    } else {
-                        first_part_value.location_payload.small.register = first_part_ra;
-                        isel.live_registers.set(first_part_ra, first_part_vi);
-                    }
+                        first_part_vi.isVector(isel) == ra.isVector())
+                        ra
+                    else if (first_part_vi.isVector(isel)) try isel.allocVecReg() else try isel.allocIntReg();
 
                     const vi_size = vi.size(isel);
                     while (part_it.next()) |part_vi| {
@@ -1186,6 +1197,7 @@ pub const Index = enum(u32) {
                     if (first_part_ra != ra) {
                         try isel.emit(if (ra.isVector()) size: switch (first_part_vi.size(isel)) {
                             else => unreachable,
+                            1 => continue :size 4,
                             2 => if (isel.target.cpu.has(.aarch64, .fullfp16))
                                 .fmov(ra.h(), .{ .register = first_part_ra.w() })
                             else
@@ -1201,7 +1213,12 @@ pub const Index = enum(u32) {
                         });
                         isel.freeReg(ra);
                     }
-                    if (insert_first_part or first_part_vi.get(isel).flags.is_padding) isel.freeReg(ra);
+                    if (insert_first_part or first_part_vi.get(isel).flags.is_padding) {
+                        isel.freeReg(ra);
+                    } else {
+                        first_part_vi.get(isel).location_payload.small.register = first_part_ra;
+                        isel.live_registers.set(first_part_ra, first_part_vi);
+                    }
                     vi = def_vi;
                     offset = 0;
                     continue;
@@ -1228,6 +1245,25 @@ pub const Index = enum(u32) {
                 .value => |parent_vi| vi = parent_vi,
             }
         }
+    }
+
+    /// Extracts one part of `vi` that is live in a register of the class from that register, which
+    /// holds the value at `start_offset` of `vi` before. Returns the register, reserved.
+    fn extractPartInPlace(vi: Value.Index, isel: *Select, is_vector: bool, start_offset: u64) !?Register.Alias {
+        var part_it = vi.parts(isel);
+        if (part_it.only() == null) while (part_it.next()) |part_vi| {
+            const part_offset = start_offset + part_vi.get(isel).offset_from_parent;
+            if (try part_vi.extractPartInPlace(isel, is_vector, part_offset)) |ra| return ra;
+        };
+        const ra = vi.register(isel) orelse return null;
+        if (ra.isVector() != is_vector) return null;
+        if (is_vector)
+            try vi.emitVectorPart(isel, ra, ra, start_offset)
+        else
+            try vi.emitIntPart(isel, ra, ra, start_offset);
+        vi.get(isel).location_payload.small.register = .zr;
+        isel.live_registers.set(ra, .allocating);
+        return ra;
     }
 
     pub fn defUndef(def_vi: Value.Index, isel: *Select, root_ty: ZigType, opts: struct {
@@ -1424,33 +1460,7 @@ pub const Index = enum(u32) {
                 4 => .fmov(dst_ra.s(), .{ .register = part_ra.w() }),
                 8 => .fmov(dst_ra.d(), .{ .register = part_ra.x() }),
             });
-            try isel.emit(switch (start_offset + part_size) {
-                else => unreachable,
-                1...4 => |end_offset| switch (part_vi.signedness(isel)) {
-                    .signed => .sbfm(part_ra.w(), src_ra.w(), .{
-                        .N = .word,
-                        .immr = @intCast(8 * start_offset),
-                        .imms = @intCast(8 * end_offset - 1),
-                    }),
-                    .unsigned => .ubfm(part_ra.w(), src_ra.w(), .{
-                        .N = .word,
-                        .immr = @intCast(8 * start_offset),
-                        .imms = @intCast(8 * end_offset - 1),
-                    }),
-                },
-                5...8 => |end_offset| switch (part_vi.signedness(isel)) {
-                    .signed => .sbfm(part_ra.x(), src_ra.x(), .{
-                        .N = .doubleword,
-                        .immr = @intCast(8 * start_offset),
-                        .imms = @intCast(8 * end_offset - 1),
-                    }),
-                    .unsigned => .ubfm(part_ra.x(), src_ra.x(), .{
-                        .N = .doubleword,
-                        .immr = @intCast(8 * start_offset),
-                        .imms = @intCast(8 * end_offset - 1),
-                    }),
-                },
-            });
+            try part_vi.emitIntPart(isel, part_ra, src_ra, start_offset);
             const value_ra = &part_vi.get(isel).location_payload.small.register;
             assert(value_ra.* == dst_ra);
             value_ra.* = .zr;
@@ -1462,6 +1472,38 @@ pub const Index = enum(u32) {
                 .free => .free,
             };
         }
+    }
+
+    /// Emits the move into the general register `dst_ra` of the part `vi` at
+    /// `offset` of the value in the general register `src_ra`.
+    fn emitIntPart(vi: Value.Index, isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias, offset: u64) !void {
+        try isel.emit(switch (offset + vi.size(isel)) {
+            else => unreachable,
+            1...4 => |end_offset| switch (vi.signedness(isel)) {
+                .signed => .sbfm(dst_ra.w(), src_ra.w(), .{
+                    .N = .word,
+                    .immr = @intCast(8 * offset),
+                    .imms = @intCast(8 * end_offset - 1),
+                }),
+                .unsigned => .ubfm(dst_ra.w(), src_ra.w(), .{
+                    .N = .word,
+                    .immr = @intCast(8 * offset),
+                    .imms = @intCast(8 * end_offset - 1),
+                }),
+            },
+            5...8 => |end_offset| switch (vi.signedness(isel)) {
+                .signed => .sbfm(dst_ra.x(), src_ra.x(), .{
+                    .N = .doubleword,
+                    .immr = @intCast(8 * offset),
+                    .imms = @intCast(8 * end_offset - 1),
+                }),
+                .unsigned => .ubfm(dst_ra.x(), src_ra.x(), .{
+                    .N = .doubleword,
+                    .immr = @intCast(8 * offset),
+                    .imms = @intCast(8 * end_offset - 1),
+                }),
+            },
+        });
     }
 
     /// Emits the move into `dst_ra`, of either class, of the part `vi` at
@@ -1821,7 +1863,7 @@ pub const FieldPartIterator = struct {
     /// fits one.
     pub fn isVectorField(ty: ZigType, size: u64, zcu: *Zcu) bool {
         return Value.isVectorSize(size) and
-            CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+            CallAbiIterator.homogeneousAggregate(zcu, ty) != null;
     }
 
     pub fn next(it: *FieldPartIterator, isel: *Select) !?struct { offset: u64, vi: Value.Index } {
@@ -1884,7 +1926,7 @@ pub const FieldPartIterator = struct {
             var skip_padding = false;
             type_key: switch (ip.indexToKey(ty.toIntern())) {
                 else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
-                .int_type => |int_type| switch (int_type.bits) {
+                .int_type => |int_type| bits: switch (int_type.bits) {
                     0 => unreachable,
                     // A part boundary of the enclosing value falls inside the
                     // integer, as for an 8-byte field at offset 4 of an extern
@@ -1900,7 +1942,7 @@ pub const FieldPartIterator = struct {
                         const parts_len = @divCeil(bits, 64);
                         vi.setParts(isel, @intCast(parts_len));
                         for (0..parts_len) |part_index| _ = vi.addPart(isel, 8 * part_index, 8);
-                    },
+                    } else continue :bits 64,
                     else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
                 },
                 .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
@@ -2016,7 +2058,15 @@ pub const FieldPartIterator = struct {
                     skip_padding = !partition.split(isel, vi);
                 },
                 .simple_type => |simple_type| switch (simple_type) {
-                    .f16, .f32, .f64, .f128, .c_longdouble => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
+                    .f16, .f32, .f64, .f128, .c_longdouble => {
+                        // A part of the memory of the float is accessed on its own, or is in another
+                        // register than the rest.
+                        const stride = @as(u64, 1) << @intCast(@ctz(next_part_offset | next_part_size | size));
+                        const parts_len = @divExact(size, stride);
+                        assert(parts_len > 1);
+                        vi.setParts(isel, @intCast(parts_len));
+                        for (0..@intCast(parts_len)) |part_index| _ = vi.addPart(isel, stride * part_index, stride);
+                    },
                     .f80 => continue :type_key .{ .int_type = .{ .signedness = .unsigned, .bits = 80 } },
                     .usize,
                     .isize,
@@ -2150,7 +2200,11 @@ pub const FieldPartIterator = struct {
                             },
                             .payload => {
                                 if (offset >= field_begin and offset + size <= field_end) {
-                                    ty = try isel.pt.arrayType(.{ .len = field_size, .child = .u8_type });
+                                    // Floats that are passed in vector registers are split like in a struct.
+                                    ty = try isel.pt.arrayType(if (CallAbiIterator.homogeneousAggregate(zcu, ty)) |aggregate|
+                                        .{ .len = aggregate.len, .child = aggregate.fdt.scalarType().toIntern() }
+                                    else
+                                        .{ .len = field_size, .child = .u8_type });
                                     ty_size = field_size;
                                     offset -= field_begin;
                                     continue :type_key ip.indexToKey(ty.toIntern());
@@ -2239,6 +2293,19 @@ pub const Materialize = struct {
                 .imms = 0b111100,
             } }),
         });
+    }
+
+    /// Emits the low `size` bytes of `bits`, extended like by a load.
+    fn emitLiteralPart(mat: Value.Materialize, isel: *Select, size: u64, bits: u64) !void {
+        const shift: u6 = @intCast(8 * (8 - size));
+        const extended: u64 = switch (mat.vi.signedness(isel)) {
+            .signed => @bitCast(@as(i64, @bitCast(bits << shift)) >> shift),
+            .unsigned => bits << shift >> shift,
+        };
+        if (size <= 4)
+            try isel.movImmediate(mat.ra.w(), @as(u32, @truncate(extended)))
+        else
+            try isel.movImmediate(mat.ra.x(), extended);
     }
 
     /// Makes `mat.vi` live in `mat.ra`, which is free.
@@ -2450,22 +2517,20 @@ pub const Materialize = struct {
                                 } },
                             },
                             .int => |int| break :free switch (int.storage) {
-                                .u64 => |imm| try isel.movImmediate(switch (size) {
-                                    else => unreachable,
-                                    1...4 => mat.ra.w(),
-                                    5...8 => mat.ra.x(),
-                                }, @bitCast(std.math.shr(u64, imm, 8 * offset))),
-                                .i64 => |imm| switch (size) {
+                                .u64 => |imm| try mat.emitLiteralPart(isel, size, std.math.shr(u64, imm, 8 * offset)),
+                                .i64 => |imm| if (offset != 0 or size != ZigType.fromInterned(int.ty).abiSize(isel.pt.zcu))
+                                    try mat.emitLiteralPart(isel, size, @bitCast(std.math.shr(i64, imm, 8 * offset)))
+                                else switch (size) {
                                     else => unreachable,
                                     1...4 => try isel.movImmediate(mat.ra.w(), @as(u32, @bitCast(@as(i32, @truncate(std.math.shr(i64, imm, 8 * offset)))))),
                                     5...8 => try isel.movImmediate(mat.ra.x(), @bitCast(std.math.shr(i64, imm, 8 * offset))),
                                 },
                                 .big_int => |big_int| {
-                                    assert(size == 8);
+                                    assert(offset % 8 + size <= 8);
                                     var imm: u64 = 0;
                                     const limb_bits = @bitSizeOf(std.math.big.Limb);
                                     const limbs = @divExact(64, limb_bits);
-                                    var limb_index: usize = @intCast(@divExact(offset, @divExact(limb_bits, 8)) + limbs);
+                                    var limb_index: usize = @intCast(@divExact(offset - offset % 8, @divExact(limb_bits, 8)) + limbs);
                                     for (0..limbs) |_| {
                                         limb_index -= 1;
                                         if (limb_index >= big_int.limbs.len) continue;
@@ -2479,7 +2544,7 @@ pub const Materialize = struct {
                                             if (big_int.limbs[limb_index] != 0) break ~imm;
                                         } else -%imm;
                                     }
-                                    try isel.movImmediate(mat.ra.x(), imm);
+                                    try mat.emitLiteralPart(isel, size, imm >> @intCast(8 * (offset % 8)));
                                 },
                             },
                             .err => |err| continue :constant_key .{ .int = .{
@@ -2599,6 +2664,8 @@ pub const Materialize = struct {
                                     64 => continue :storage .{ .f64 = @floatCast(imm) },
                                     128 => {
                                         const bits: u128 = @bitCast(imm);
+                                        if (!mat.ra.isVector())
+                                            break :free try mat.emitLiteralPart(isel, size, @truncate(bits >> @intCast(8 * offset)));
                                         const hi64: u64 = @intCast(bits >> 64);
                                         const lo64: u64 = @truncate(bits >> 0);
                                         const temp_ra = try isel.allocIntReg();

@@ -1183,6 +1183,163 @@ test "stack arguments staged while the argument registers hold arguments and eve
     try expect(S.caller(&values, &pair) == expected);
 }
 
+test "more small structs from calls as arguments than there are registers" {
+    const S = struct {
+        fn Struct(comptime size: comptime_int) type {
+            return extern struct {
+                bytes: [size]u8,
+
+                noinline fn get(first: u8) callconv(.c) @This() {
+                    var result: @This() = undefined;
+                    for (&result.bytes, 0..) |*byte, i| byte.* = first + @as(u8, @intCast(i));
+                    return result;
+                }
+                noinline fn check(
+                    a: @This(),
+                    b: @This(),
+                    c: @This(),
+                    d: @This(),
+                    e: @This(),
+                    f: @This(),
+                    g: @This(),
+                    h: @This(),
+                    i: @This(),
+                    j: @This(),
+                    k: @This(),
+                    l: @This(),
+                ) callconv(.c) bool {
+                    for ([_]@This(){ a, b, c, d, e, f, g, h, i, j, k, l }, 1..) |x, first| {
+                        for (x.bytes, first..) |byte, expected| if (byte != expected) return false;
+                    }
+                    return true;
+                }
+            };
+        }
+    };
+    inline for (.{ 3, 5, 6, 7 }) |size| {
+        const get = S.Struct(size).get;
+        try expect(S.Struct(size).check(get(1), get(2), get(3), get(4), get(5), get(6), get(7), get(8), get(9), get(10), get(11), get(12)));
+    }
+}
+test "return a struct argument on the stack that is also read as an integer" {
+    const S = struct {
+        const Floats = extern struct { a: [2]f32, b: [2]f32 };
+        noinline fn read(
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            floats: Floats,
+            bits: *u64,
+        ) callconv(.c) Floats {
+            bits.* = @as(*align(4) const u64, @ptrCast(&floats)).*;
+            return floats;
+        }
+    };
+    var bits: u64 = undefined;
+    const floats = S.read(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = .{ 9, 10 }, .b = .{ 11, 12 } }, &bits);
+    try expect(bits == @as(u64, @bitCast([2]f32{ 9, 10 })));
+    try expect(floats.a[0] == 9 and floats.a[1] == 10 and floats.b[0] == 11 and floats.b[1] == 12);
+}
+test "tail call with arguments on the stack keeps the variables of the caller" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
+
+    const S = struct {
+        noinline fn add(p: *const u8, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u8) callconv(.c) u8 {
+            return p.* + x;
+        }
+        noinline fn forward(p: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, x: u8) callconv(.c) u8 {
+            var local: u8 = 100;
+            std.mem.doNotOptimizeAway(&local);
+            return @call(.always_tail, add, .{ p, a, b, c, d, e, f, g, x + 1 });
+        }
+        noinline fn call(x: u8) u8 {
+            var local: u8 = x;
+            std.mem.doNotOptimizeAway(&local);
+            return forward(&local, 1, 2, 3, 4, 5, 6, 7, 5);
+        }
+    };
+    try expect(S.call(50) == 56);
+}
+
+test "read a part of a float in a struct or union argument" {
+    const S = struct {
+        const Struct = extern struct { a: f64 };
+        const Union = extern union { a: f64, b: f64 };
+        const Unaligned = extern struct { a: u32, b: f64 align(4) };
+        noinline fn first(x: Struct, y: Union) callconv(.c) u64 {
+            return @bitCast([2]u32{ @as(*const u32, @ptrCast(&x)).*, @as(*const u32, @ptrCast(&y)).* });
+        }
+        noinline fn copy(
+            first_int: *u32,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            x: Unaligned,
+        ) callconv(.c) Unaligned {
+            first_int.* = @as(*const u32, @ptrCast(&x)).*;
+            return x;
+        }
+    };
+    const a: f64 = 1.1;
+    const b: f64 = 2.3;
+    const result: [2]u32 = @bitCast(S.first(.{ .a = a }, .{ .a = b }));
+    try expect(result[0] == @as([2]u32, @bitCast(a))[0]);
+    try expect(result[1] == @as([2]u32, @bitCast(b))[0]);
+
+    var int: u32 = undefined;
+    const copy = S.copy(&int, 1, 2, 3, 4, 5, 6, 7, .{ .a = 3, .b = 4.5 });
+    try expect(int == 3 and copy.a == 3 and copy.b == 4.5);
+}
+test "read a part of a computed or selected value" {
+    const S = struct {
+        const Unaligned = extern struct { a: u32, b: f64 align(4) };
+        noinline fn sum(comptime T: type, a: T, b: T) u32 {
+            const x = a + b;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        noinline fn both(a: u64, b: u64, x_ptr: *u64) u32 {
+            const x = a * b;
+            x_ptr.* = x + 1;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        noinline fn select(comptime T: type, condition: bool) u32 {
+            const x: T = if (condition) one(T) else 3;
+            return @as(*const u32, @ptrCast(&x)).* ^ 1;
+        }
+        fn one(comptime T: type) T {
+            return if (@typeInfo(T) == .float) 1.1 else 0x1234567890abcdef << (@bitSizeOf(T) - 64);
+        }
+        fn first(x: anytype) u32 {
+            const array: [@divExact(@sizeOf(@TypeOf(x)), 4)]u32 = @bitCast(x);
+            return array[0] ^ 1;
+        }
+        // The float is in two registers.
+        noinline fn make(a: f64, b: f64) callconv(.c) Unaligned {
+            return .{ .a = 1, .b = a + b };
+        }
+    };
+    try expect(S.sum(u64, 0x1234567890abcdef, 5) == S.first(@as(u64, 0x1234567890abcdf4)));
+    try expect(S.sum(f64, 1.25, 2.3) == S.first(@as(f64, 1.25) + 2.3));
+    var x: u64 = undefined;
+    try expect(S.both(0x123456789, 0x10001, &x) == S.first(@as(u64, 0x123456789 * 0x10001)));
+    try expect(x == 0x123456789 * 0x10001 + 1);
+    inline for (.{ u64, f64 }) |T| {
+        try expect(S.select(T, true) == S.first(S.one(T)));
+        try expect(S.select(T, false) == S.first(@as(T, 3)));
+    }
+    const made = S.make(1.25, 2.5);
+    try expect(made.a == 1 and made.b == 3.75);
+}
 test "undefined bits above small C parameters and results are ignored" {
     if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
     // It calls functions with wider types than they have, which only works if AAPCS64 allows it.
