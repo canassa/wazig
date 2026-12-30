@@ -552,6 +552,82 @@ pub fn writeRelocs(self: *ZigObject, macho_file: *MachO) error{ AlreadyReported,
     }
 }
 
+/// The debug sections which refer to code and data.
+fn debugSectionsWithRelocs(dwarf: *Dwarf) [5]*Dwarf.Section {
+    return .{
+        &dwarf.debug_aranges.section,
+        &dwarf.debug_info.section,
+        &dwarf.debug_line.section,
+        &dwarf.debug_loclists.section,
+        &dwarf.debug_rnglists.section,
+    };
+}
+
+/// Returns null if the address gets no relocation, because nothing defines the symbol.
+fn debugRelocTarget(self: *ZigObject, macho_file: *MachO, symbol: link.File.SymbolId) ?struct {
+    r_symbolnum: u32,
+    r_extern: bool,
+} {
+    const sym = self.getSymbolRef(@backingInt(symbol), macho_file).getSymbol(macho_file) orelse return null;
+    if (sym.getAtom(macho_file)) |atom| {
+        if (!atom.isAlive()) return null;
+        // Like Clang, relative to the section and not to the symbol: consumers of debug info
+        // ignore relocations and expect the address within the object in its place.
+        return .{ .r_symbolnum = atom.out_n_sect + 1, .r_extern = false };
+    }
+    return .{ .r_symbolnum = sym.getOutputSymtabIndex(macho_file) orelse return null, .r_extern = true };
+}
+
+/// Debug sections are not atoms, so `calcNumRelocs` leaves them out.
+pub fn calcNumDebugRelocs(self: *ZigObject, macho_file: *MachO) void {
+    const dwarf = if (self.dwarf) |*dwarf| dwarf else return;
+    for (debugSectionsWithRelocs(dwarf)) |sec| {
+        const header = &macho_file.sections.items(.header)[sec.index];
+        for (sec.units.items) |*unit| {
+            for (unit.entries.items) |*entry| {
+                for (entry.external_relocs.items) |reloc| {
+                    if (self.debugRelocTarget(macho_file, reloc.target_sym) != null) header.nreloc += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the references in the debug sections, and creates relocations for those to code and
+/// data. The offsets into debug sections need none: linkers leave debug info in the object.
+pub fn writeDebugRelocs(self: *ZigObject, macho_file: *MachO) link.Error!void {
+    const diags = &macho_file.base.comp.link_diags;
+    const dwarf = if (self.dwarf) |*dwarf| dwarf else return;
+    for (debugSectionsWithRelocs(dwarf)) |sec| {
+        const relocs = macho_file.sections.items(.relocs)[sec.index].items;
+        var i: usize = 0;
+        for (sec.units.items) |*unit| {
+            for (unit.entries.items) |*entry| {
+                const entry_off = unit.off + unit.header_len + entry.off;
+                for (entry.external_relocs.items) |reloc| {
+                    const target = self.debugRelocTarget(macho_file, reloc.target_sym) orelse continue;
+                    relocs[i] = .{
+                        .r_address = try macho_file.cast(i32, entry_off + reloc.source_off),
+                        .r_symbolnum = try macho_file.cast(u24, target.r_symbolnum),
+                        .r_pcrel = 0,
+                        .r_length = 3,
+                        .r_extern = @intFromBool(target.r_extern),
+                        .r_type = switch (macho_file.getTarget().cpu.arch) {
+                            .aarch64 => @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED),
+                            .x86_64 => @backingInt(macho.reloc_type_x86_64.X86_64_RELOC_UNSIGNED),
+                            else => unreachable,
+                        },
+                    };
+                    i += 1;
+                }
+            }
+        }
+        assert(i == relocs.len);
+    }
+    dwarf.resolveRelocs() catch |err|
+        return diags.fail("failed to resolve debug info relocations: {t}", .{err});
+}
+
 // TODO we need this because not everything gets written out incrementally.
 // For example, TLS data gets written out via traditional route.
 // Is there any better way of handling this?

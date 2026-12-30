@@ -236,9 +236,11 @@ pub fn createEmpty(
     if (opt_zcu) |zcu| {
         if (!use_llvm) {
             const index: File.Index = @intCast(try self.files.addOne(gpa));
+            // The same name as with LLVM. A debugger finds a member of a static library by its name,
+            // so a C file must not have the same one.
             self.files.set(index, .{ .zig_object = .{
                 .index = index,
-                .basename = try std.fmt.allocPrint(arena, "{s}.o", .{
+                .basename = try std.fmt.allocPrint(arena, "{s}_zcu.o", .{
                     fs.path.stem(zcu.main_mod.root_src_path),
                 }),
             } });

@@ -74,24 +74,6 @@ pub const InfoReader = struct {
         };
     }
 
-    pub fn seekToDie(p: *InfoReader, code: Code, cuh: CompileUnitHeader, abbrev_reader: *AbbrevReader) !void {
-        const cuh_length = math.cast(usize, cuh.length) orelse return error.Overflow;
-        const end_pos = p.pos + switch (cuh.format) {
-            .dwarf32 => @as(usize, 4),
-            .dwarf64 => 12,
-        } + cuh_length;
-        while (p.pos < end_pos) {
-            const di_code = try p.readUleb128(u64);
-            if (di_code == 0) return error.UnexpectedEndOfFile;
-            if (di_code == code) return;
-
-            while (try abbrev_reader.readAttr()) |attr| {
-                try p.skip(attr.form, cuh);
-            }
-        }
-        return error.UnexpectedEndOfFile;
-    }
-
     /// When skipping attributes, we don't really need to be able to handle them all
     /// since we only ever care about the DW_TAG_compile_unit.
     pub fn skip(p: *InfoReader, form: Form, cuh: CompileUnitHeader) !void {
@@ -144,6 +126,10 @@ pub const InfoReader = struct {
             },
 
             else => if (cuh.version >= 5) switch (form) {
+                dw.FORM.rnglistx => {
+                    _ = try p.readUleb128(u64);
+                },
+
                 dw.FORM.strx,
                 dw.FORM.strx1,
                 dw.FORM.strx2,
@@ -321,10 +307,20 @@ pub const AbbrevReader = struct {
         };
     }
 
+    /// Leaves the reader at the attributes of the declaration.
+    pub fn findDecl(p: *AbbrevReader, code: Code) !?AbbrevDecl {
+        while (try p.readDecl()) |decl| {
+            if (decl.code == code) return decl;
+            while (try p.readAttr()) |_| {}
+        }
+        return null;
+    }
+
     pub fn readAttr(p: *AbbrevReader) !?AbbrevAttr {
         const pos = p.pos;
         const at = try p.readUleb128(At);
         const form = try p.readUleb128(Form);
+        if (form == dw.FORM.implicit_const) _ = try p.readUleb128(i64);
         return if (at == 0 and form == 0) null else .{
             .at = at,
             .form = form,

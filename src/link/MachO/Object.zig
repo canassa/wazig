@@ -52,6 +52,8 @@ atoms_extra: std.ArrayList(u32) = .empty,
 platform: ?MachO.Platform = null,
 compile_unit: ?CompileUnit = null,
 stab_files: std.ArrayList(StabFile) = .empty,
+/// Every symbol in `stab_files`. The others belong to `compile_unit`, if there is one.
+stab_symbols: std.array_hash_map.Auto(Symbol.Index, void) = .empty,
 
 eh_frame_sect_index: ?u8 = null,
 compact_unwind_sect_index: ?u8 = null,
@@ -94,6 +96,7 @@ pub fn deinit(self: *Object, allocator: Allocator) void {
         sf.stabs.deinit(allocator);
     }
     self.stab_files.deinit(allocator);
+    self.stab_symbols.deinit(allocator);
     self.data_in_code.deinit(allocator);
 }
 
@@ -1019,6 +1022,7 @@ fn initSymbolStabs(self: *Object, allocator: Allocator, nlists: anytype, macho_f
                 },
             }
             try sf.stabs.append(allocator, stab);
+            if (stab.index) |index| try self.stab_symbols.put(allocator, index, {});
         }
 
         try self.stab_files.append(allocator, sf);
@@ -1492,12 +1496,11 @@ fn findCompileUnit(self: *Object, gpa: Allocator, ctx: Dwarf) !CompileUnit {
     var abbrev_reader = Dwarf.AbbrevReader{ .ctx = ctx };
 
     const cuh = try info_reader.readCompileUnitHeader();
+    const cu_code = try info_reader.readUleb128(Dwarf.Code);
+
     try abbrev_reader.seekTo(cuh.debug_abbrev_offset);
-
-    const cu_decl = (try abbrev_reader.readDecl()) orelse return error.UnexpectedEndOfFile;
+    const cu_decl = (try abbrev_reader.findDecl(cu_code)) orelse return error.UnexpectedEndOfFile;
     if (cu_decl.tag != Dwarf.TAG.compile_unit) return error.UnexpectedTag;
-
-    try info_reader.seekToDie(cu_decl.code, cuh, &abbrev_reader);
 
     const Pos = struct {
         pos: usize,
@@ -1886,6 +1889,7 @@ fn calcStabsSize(self: *Object, macho_file: *MachO) void {
             const file = ref.getFile(macho_file) orelse continue;
             if (file.getIndex() != self.index) continue;
             if (!sym.flags.output_symtab) continue;
+            if (self.stab_symbols.contains(@intCast(i))) continue;
             if (macho_file.base.isObject()) {
                 const name = sym.getName(macho_file);
                 if (name.len > 0 and (name[0] == 'L' or name[0] == 'l')) continue;
@@ -1899,9 +1903,8 @@ fn calcStabsSize(self: *Object, macho_file: *MachO) void {
                 self.output_symtab_ctx.nstabs += 1; // N_STSYM
             }
         }
-    } else {
-        assert(self.hasSymbolStabs());
-
+    }
+    if (self.hasSymbolStabs()) {
         for (self.stab_files.items) |sf| {
             self.output_symtab_ctx.nstabs += 4; // N_SO, N_SO, N_OSO, N_SO
             self.output_symtab_ctx.strsize += @as(u32, @intCast(sf.getCompDir(self.*).len + 1)); // comp_dir
@@ -2233,6 +2236,7 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
             const file = ref.getFile(macho_file) orelse continue;
             if (file.getIndex() != self.index) continue;
             if (!sym.flags.output_symtab) continue;
+            if (self.stab_symbols.contains(@intCast(i))) continue;
             if (macho_file.base.isObject()) {
                 const name = sym.getName(macho_file);
                 if (name.len > 0 and (name[0] == 'L' or name[0] == 'l')) continue;
@@ -2279,9 +2283,9 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
             .n_desc = @bitCast(@as(u16, 0)),
             .n_value = 0,
         };
-    } else {
-        assert(self.hasSymbolStabs());
-
+        index += 1;
+    }
+    if (self.hasSymbolStabs()) {
         for (self.stab_files.items) |sf| {
             const comp_dir = sf.getCompDir(self);
             const tu_name = sf.getTuName(self);
@@ -2317,7 +2321,7 @@ fn writeStabs(self: Object, stroff: u32, macho_file: *MachO, ctx: anytype) void 
             // N_OSO path
             ctx.symtab.items[index] = .{
                 .n_strx = n_strx,
-                .n_type = .{ .stab = .so },
+                .n_type = .{ .stab = .oso },
                 .n_sect = 0,
                 .n_desc = @bitCast(@as(u16, 1)),
                 .n_value = sf.getOsoModTime(self),

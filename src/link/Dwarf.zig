@@ -78,6 +78,8 @@ pub const AddressSize = enum(u8) {
 
 const ModInfo = struct {
     root_dir_path: Entry.Index,
+    /// The same path in `DebugInfo.compileUnitStrings`.
+    comp_dir: Entry.Index,
     dirs: std.array_hash_map.Auto(Unit.Index, void),
     files: std.array_hash_map.Auto(Zcu.File.Index, void),
 
@@ -161,9 +163,25 @@ const DebugInfo = struct {
     section: Section,
 
     fn headerBytes(dwarf: *Dwarf) u32 {
+        const compile_unit = compileUnitAbbrevCode(dwarf);
+        const compile_unit_offsets: u32 = if (compile_unit == .compile_unit_macho_object) 7 else 6;
         return dwarf.unitLengthBytes() + 2 + 1 + 1 + dwarf.sectionOffsetBytes() +
-            uleb128Bytes(@backingInt(AbbrevCode.compile_unit)) + 1 + dwarf.sectionOffsetBytes() * 6 + uleb128Bytes(0) +
+            uleb128Bytes(@backingInt(compile_unit)) + 1 + dwarf.sectionOffsetBytes() * compile_unit_offsets + uleb128Bytes(0) +
             uleb128Bytes(@backingInt(AbbrevCode.module)) + dwarf.sectionOffsetBytes() + uleb128Bytes(0);
+    }
+
+    fn compileUnitAbbrevCode(dwarf: *Dwarf) AbbrevCode {
+        return if (dwarf.bin_file.tag == .macho and dwarf.bin_file.isRelocatable())
+            .compile_unit_macho_object
+        else
+            .compile_unit;
+    }
+
+    fn compileUnitStrings(dwarf: *Dwarf) struct { Section.Index, *StringSection } {
+        return if (compileUnitAbbrevCode(dwarf) == .compile_unit_macho_object)
+            .{ .debug_str, &dwarf.debug_str }
+        else
+            .{ .debug_line_str, &dwarf.debug_line_str };
     }
 
     fn declEntryLineOff(dwarf: *Dwarf) u32 {
@@ -2622,6 +2640,7 @@ fn getUnit(dwarf: *Dwarf, mod: *Module) !Unit.Index {
         errdefer _ = dwarf.mods.pop();
         mod_gop.value_ptr.* = .{
             .root_dir_path = undefined,
+            .comp_dir = undefined,
             .dirs = .empty,
             .files = .empty,
         };
@@ -4835,10 +4854,12 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
         try dwarf.const_pool.flushPending(pt, dwarf.constPoolUser());
     }
 
+    const compile_unit_strings_sec, const compile_unit_strings = DebugInfo.compileUnitStrings(dwarf);
     for (dwarf.mods.keys(), dwarf.mods.values()) |mod, *mod_info| {
         const root_dir_path = try mod.root.toAbsolute(&zcu.comp.dirs, dwarf.gpa);
         defer dwarf.gpa.free(root_dir_path);
         mod_info.root_dir_path = try dwarf.debug_line_str.addString(dwarf, root_dir_path);
+        mod_info.comp_dir = try compile_unit_strings.addString(dwarf, root_dir_path);
     }
 
     var header_aw: Writer.Allocating = .init(dwarf.gpa);
@@ -4971,27 +4992,28 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             const compile_unit_off: u32 = @intCast(hw.end);
-            hw.writeUleb128(try dwarf.refAbbrevCode(.compile_unit)) catch unreachable;
+            const compile_unit = DebugInfo.compileUnitAbbrevCode(dwarf);
+            hw.writeUleb128(try dwarf.refAbbrevCode(compile_unit)) catch unreachable;
             hw.writeByte(DW.LANG.Zig) catch unreachable;
             unit_ptr.cross_section_relocs.appendAssumeCapacity(.{
                 .source_off = @intCast(hw.end),
-                .target_sec = .debug_line_str,
+                .target_sec = compile_unit_strings_sec,
                 .target_unit = StringSection.unit,
-                .target_entry = (try dwarf.debug_line_str.addString(dwarf, "zig " ++ @import("build_options").zig_version)).toOptional(),
+                .target_entry = (try compile_unit_strings.addString(dwarf, "zig " ++ @import("build_options").zig_version)).toOptional(),
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             unit_ptr.cross_section_relocs.appendAssumeCapacity(.{
                 .source_off = @intCast(hw.end),
-                .target_sec = .debug_line_str,
+                .target_sec = compile_unit_strings_sec,
                 .target_unit = StringSection.unit,
-                .target_entry = mod_info.root_dir_path.toOptional(),
+                .target_entry = mod_info.comp_dir.toOptional(),
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             unit_ptr.cross_section_relocs.appendAssumeCapacity(.{
                 .source_off = @intCast(hw.end),
-                .target_sec = .debug_line_str,
+                .target_sec = compile_unit_strings_sec,
                 .target_unit = StringSection.unit,
-                .target_entry = (try dwarf.debug_line_str.addString(dwarf, mod.root_src_path)).toOptional(),
+                .target_entry = (try compile_unit_strings.addString(dwarf, mod.root_src_path)).toOptional(),
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             unit_ptr.cross_unit_relocs.appendAssumeCapacity(.{
@@ -5014,6 +5036,8 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
             });
             hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             hw.writeUleb128(0) catch unreachable;
+            if (compile_unit == .compile_unit_macho_object)
+                hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             hw.writeUleb128(try dwarf.refAbbrevCode(.module)) catch unreachable;
             unit_ptr.cross_section_relocs.appendAssumeCapacity(.{
                 .source_off = @intCast(hw.end),
@@ -5283,6 +5307,7 @@ const AbbrevCode = enum {
     // the rest are unrestricted other than empty variants must not be longer
     // than the non-empty variant, and so should appear first
     compile_unit,
+    compile_unit_macho_object,
     module,
     empty_file,
     file,
@@ -5759,6 +5784,24 @@ const AbbrevCode = enum {
                 .{ .stmt_list, .sec_offset },
                 .{ .rnglists_base, .sec_offset },
                 .{ .ranges, .rnglistx },
+            },
+        },
+        // Linkers copy the name and the directory into the debug map. Apple's linker and LLD do not
+        // know `DW_FORM_line_strp`. Without `DW_AT_addr_base`, `dsymutil` makes invalid ranges: it
+        // creates a `.debug_addr` for them. Nothing uses the value which it has here.
+        .compile_unit_macho_object = .{
+            .tag = .compile_unit,
+            .children = true,
+            .attrs = &.{
+                .{ .language, .data1 },
+                .{ .producer, .strp },
+                .{ .comp_dir, .strp },
+                .{ .name, .strp },
+                .{ .base_types, .ref_addr },
+                .{ .stmt_list, .sec_offset },
+                .{ .rnglists_base, .sec_offset },
+                .{ .ranges, .rnglistx },
+                .{ .addr_base, .sec_offset },
             },
         },
         .module = .{

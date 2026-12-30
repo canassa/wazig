@@ -328,6 +328,7 @@ fn calcSectionSizes(macho_file: *MachO) !void {
         }
         if (macho_file.getZigObject()) |zo| {
             File.calcSymtabSize(zo.asFile(), macho_file);
+            zo.calcNumDebugRelocs(macho_file);
         }
 
         MachO.updateLinkeditSizeWorker(macho_file, .data_in_code);
@@ -576,8 +577,9 @@ fn allocateSegment(macho_file: *MachO) void {
         }
     }
 
-    seg.vmsize = vmaddr - seg.vmaddr;
     seg.filesize = fileoff - seg.fileoff;
+    // The gaps between sections can be larger in the file, but other tools reject such a segment.
+    seg.vmsize = @max(vmaddr - seg.vmaddr, seg.filesize);
 }
 
 // We need to sort relocations in descending order to be compatible with Apple's linker.
@@ -605,7 +607,8 @@ fn writeSections(macho_file: *MachO) link.Error!void {
     const slice = macho_file.sections.slice();
     for (slice.items(.header), slice.items(.out), slice.items(.relocs), 0..) |header, *out, *relocs, n_sect| {
         if (header.isZerofill()) continue;
-        if (!macho_file.isZigSection(@intCast(n_sect))) { // TODO this is wrong; what about debug sections?
+        // The contents of these sections are in the file already.
+        if (!macho_file.isZigSection(@intCast(n_sect)) and !macho_file.isDebugSection(@intCast(n_sect))) {
             const size = try macho_file.cast(usize, header.size);
             try out.resize(gpa, size);
             const padding_byte: u8 = if (header.isCode() and cpu_arch == .x86_64) 0xcc else 0;
@@ -645,6 +648,7 @@ fn writeSections(macho_file: *MachO) link.Error!void {
 
     if (macho_file.getZigObject()) |zo| {
         try zo.writeRelocs(macho_file);
+        try zo.writeDebugRelocs(macho_file);
     }
 }
 
