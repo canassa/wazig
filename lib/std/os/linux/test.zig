@@ -184,6 +184,25 @@ test "sigemptyset" {
     }
 }
 
+test "rt_sigaction writes nothing after k_sigaction" {
+    // `rt_sigaction` has another parameter there.
+    if (builtin.cpu.arch.isSPARC()) return error.SkipZigTest;
+
+    var old: extern struct {
+        ksa: linux.k_sigaction,
+        guard: [32]u8,
+    } = .{ .ksa = undefined, .guard = @splat(0xaa) };
+    const result = linux.syscall4(
+        .rt_sigaction,
+        @backingInt(linux.SIG.USR1),
+        0,
+        @intFromPtr(&old),
+        @sizeOf(linux.sigset_t),
+    );
+    try expectEqual(.SUCCESS, linux.errno(result));
+    try expectEqual(@as([32]u8, @splat(0xaa)), old.guard);
+}
+
 test "sysinfo" {
     var info: linux.Sysinfo = undefined;
     const result: usize = linux.sysinfo(&info);
