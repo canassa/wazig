@@ -1,0 +1,52 @@
+name: check fixes
+on:
+  push:
+    branches: [ci-check]
+permissions:
+  contents: read
+env:
+  ZIG_VERSION: "0.17.1"
+jobs:
+  test:
+    name: ${{ matrix.src }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        src: [before, after]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 10
+      - name: Use the sources without the fixes
+        if: matrix.src == 'before'
+        run: git checkout HEAD~4 -- src
+      - name: Build the compiler without LLVM
+        run: |
+          python3 scripts/fetch_release_input.py --out-dir "$RUNNER_TEMP" "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}/zig" build --prefix "$RUNNER_TEMP/stage3" \
+            --maxrss 15000000000 -Denable-llvm=false -Duse-llvm=true -Doptimize=ReleaseSafe -Dno-langref -Dversion-string=0.0.0-ci.1
+      - name: New behavior tests
+        if: ${{ !cancelled() }}
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"; failed=0
+          for m in "-ODebug" "-ODebug -fstrip" "-OReleaseSafe -fstrip" "-OReleaseFast -fstrip"; do for f in error value_copies; do
+            echo "$f $m"; "$zig" test --zig-lib-dir lib -fno-llvm $m "test/behavior/$f.zig" 2>&1 | grep -aE 'FAIL|passed' || true
+            [ "${PIPESTATUS[0]}" = 0 ] || failed=1
+          done; done
+          exit $failed
+      - name: Compile error test
+        if: ${{ !cancelled() }}
+        run: |
+          "$RUNNER_TEMP/stage3/bin/zig" build-obj --zig-lib-dir lib -fno-llvm -fno-emit-bin -target x86_64-linux test/cases/compile_errors/min_max_float_and_integer_that_loses_precision.zig 2>&1 | tail -30 || true
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-cases -Dversion-string=0.0.0-ci.1 -Dskip-llvm -Dtest-filter=min_max -Dtest-filter=compile_errors --summary failures
+      - name: All behavior tests
+        if: ${{ !cancelled() && matrix.src == 'after' }}
+        run: |
+          zig="$RUNNER_TEMP/stage3/bin/zig"; failed=0
+          for cpu in baseline x86_64_v3; do for m in "-ODebug" "-OReleaseSafe -fstrip" "-OReleaseFast -fstrip"; do
+            echo "$cpu $m"; "$zig" test --zig-lib-dir lib -fno-llvm -target x86_64-linux -mcpu=$cpu $m test/behavior.zig 2>&1 | grep -aE 'FAIL|passed;|panic|error:' ; [ "${PIPESTATUS[0]}" = 0 ] || failed=1
+          done; done
+          exit $failed
