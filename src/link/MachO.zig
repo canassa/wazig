@@ -50,6 +50,9 @@ extended_file_len: u64 = 0,
 /// Set by the first `flush`: each later one (an incremental update) first undoes what the
 /// last one built from the link inputs (`resetLinkState`).
 linked_once: bool = false,
+/// The output file of a static library contains the archive, and not the Zig object that the next
+/// update changes in place (`restoreZigObject`).
+zig_object_overwritten: bool = false,
 
 pagezero_seg_index: ?u8 = null,
 text_seg_index: ?u8 = null,
@@ -349,6 +352,8 @@ fn resetLinkState(self: *MachO) void {
         zo.output_symtab_ctx = .{};
         // The places of its symbols in `resolver`.
         @memset(zo.globals.items, 0);
+        if (zo.needed_undefs) |*needed| needed.deinit(gpa);
+        zo.needed_undefs = null;
         // `gcAtoms` follows the references of an atom only at its first visit.
         for (zo.atoms.items) |*atom| atom.visited.store(false, .seq_cst);
         // What the last link decided about its symbols, which can have other definitions now.
@@ -427,10 +432,11 @@ fn resetLinkState(self: *MachO) void {
         thnks.clearRetainingCapacity();
         out.clearRetainingCapacity();
         relocs.clearRetainingCapacity();
-        if (self.isZigSection(@intCast(index))) continue;
+        header.nreloc = 0;
+        // The Zig object also writes the debug sections of a relocatable in place.
+        if (self.isZigSection(@intCast(index)) or self.isDebugSection(@intCast(index))) continue;
         atoms.clearRetainingCapacity();
         header.size = 0;
-        header.nreloc = 0;
     }
     for (&[_]*?u8{
         &self.text_sect_index,
@@ -471,6 +477,15 @@ fn resetLinkState(self: *MachO) void {
     self.pagezero_seg_index = null;
     self.text_seg_index = null;
     self.linkedit_seg_index = null;
+}
+
+/// Has to be called before an update changes the Zig object of a static library.
+pub fn restoreZigObject(self: *MachO) Io.File.WritePositionalError!void {
+    if (!self.zig_object_overwritten) return;
+    const io = self.base.comp.io;
+    const data = self.getZigObject().?.data.items;
+    try self.base.file.?.writePositionalAll(io, data, 0);
+    self.zig_object_overwritten = false;
 }
 
 pub fn loadInput(self: *MachO, input: link.Input) link.Error!void {
@@ -589,7 +604,7 @@ pub fn flush(
         dylib.ordinal = @intCast(ord);
     }
 
-    self.claimUnresolved();
+    try self.claimUnresolved();
 
     self.scanRelocs() catch |err| switch (err) {
         error.HasUndefinedSymbols => return error.AlreadyReported,
@@ -1359,7 +1374,7 @@ pub fn resolveSymbols(self: *MachO) !void {
     if (self.getInternalObject()) |obj| try obj.resolveSymbols(self);
 
     // Mark live objects.
-    self.markLive();
+    try self.markLive();
 
     // Reset state of all globals after marking live objects.
     self.resolver.reset();
@@ -1386,11 +1401,11 @@ pub fn resolveSymbols(self: *MachO) !void {
     for (self.objects.items) |index| self.getFile(index).?.object.mergeSymbolVisibility(self);
 }
 
-fn markLive(self: *MachO) void {
+fn markLive(self: *MachO) error{OutOfMemory}!void {
     const tracy = trace(@src());
     defer tracy.end();
 
-    if (self.getZigObject()) |zo| zo.markLive(self);
+    if (self.getZigObject()) |zo| try zo.markLive(self);
     for (self.objects.items) |index| {
         const object = self.getFile(index).?.object;
         if (object.alive) object.markLive(self);
@@ -1466,12 +1481,12 @@ pub fn dedupLiterals(self: *MachO) !void {
     }
 }
 
-fn claimUnresolved(self: *MachO) void {
+fn claimUnresolved(self: *MachO) error{OutOfMemory}!void {
     if (self.getZigObject()) |zo| {
-        zo.asFile().claimUnresolved(self);
+        try zo.asFile().claimUnresolved(self);
     }
     for (self.objects.items) |index| {
-        self.getFile(index).?.claimUnresolved(self);
+        try self.getFile(index).?.claimUnresolved(self);
     }
 }
 
@@ -3501,6 +3516,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
 
     if (!self.base.isRelocatable()) {
         const base_vmaddr = blk: {
+            if (self.base.isDynLib()) break :blk 0; // has no __PAGEZERO, see `initSegments`
             const pagezero_size = self.pagezero_size orelse default_pagezero_size;
             break :blk mem.alignBackward(u64, pagezero_size, self.getPageSize());
         };
@@ -3720,8 +3736,6 @@ fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !vo
 }
 
 fn growSectionRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !void {
-    const comp = self.base.comp;
-    const io = comp.io;
     const sect = &self.sections.items(.header)[sect_index];
 
     if (!sect.isZerofill()) {
@@ -3749,7 +3763,7 @@ fn growSectionRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !void 
             sect.offset = @intCast(new_offset);
             sect.addr = new_addr;
         } else if (sect.offset + allocated_size == std.math.maxInt(u64)) {
-            try self.base.file.?.setLength(io, sect.offset + needed_size);
+            try self.extendFile(sect.offset + needed_size);
         }
     }
     sect.size = needed_size;
@@ -3860,6 +3874,9 @@ pub fn isDebugSection(self: MachO, sect_id: u8) bool {
         self.debug_str_sect_index,
         self.debug_aranges_sect_index,
         self.debug_line_sect_index,
+        self.debug_line_str_sect_index,
+        self.debug_loclists_sect_index,
+        self.debug_rnglists_sect_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == sect_id) return true;
@@ -5492,6 +5509,7 @@ pub fn setLength(macho_file: *MachO, length: u64) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
     macho_file.base.file.?.setLength(io, length) catch |err|
         return diags.fail("failed to set file end pos: {t}", .{err});
+    macho_file.extended_file_len = length;
 }
 
 pub fn cast(macho_file: *MachO, comptime T: type, x: anytype) error{AlreadyReported}!T {
