@@ -758,6 +758,8 @@ pub fn main(init: process.Init.Minimal) !void {
         try serveBspHandshake(&protocol_server_allocation);
         break :s &protocol_server_allocation;
     } else null;
+    // Received while the server was about to configure again.
+    var pending_message: ?Client.Message.Header = null;
 
     configure: while (true) {
         // Set of files that, if modified, imply that recompiling and rerunning
@@ -878,10 +880,14 @@ pub fn main(init: process.Init.Minimal) !void {
                 var is_fs_watching = false;
                 defer if (is_fs_watching) @panic("(zig build system) TODO file watching cannot be canceled without blocking");
 
-                try select.concurrent(.message, Server.receiveMessage, .{s});
+                const first_event: Event = if (pending_message) |header| .{ .message = header } else e: {
+                    try select.concurrent(.message, receiveMessage, .{s});
+                    break :e try select.await();
+                };
+                pending_message = null;
 
                 var in_debounce = false;
-                loop: switch (try select.await()) {
+                loop: switch (first_event) {
                     .message => |payload| {
                         const header: Client.Message.Header = try payload;
                         switch (header.tag) {
@@ -902,7 +908,7 @@ pub fn main(init: process.Init.Minimal) !void {
                                 defer gpa.free(steps);
                                 if (body.flags.watch and !Watch.have_impl) fatal("file watching is unavailable", .{});
 
-                                try select.concurrent(.message, Server.receiveMessage, .{s});
+                                try select.concurrent(.message, receiveMessage, .{s});
 
                                 maker.watch = body.flags.watch;
                                 maker.prepare(steps, &configure_source_files) catch |err| switch (err) {
@@ -944,6 +950,14 @@ pub fn main(init: process.Init.Minimal) !void {
                         switch (payload catch |err| switch (err) {
                             error.MustReconfigure => {
                                 try io.sleep(.fromMilliseconds(debounce_interval_ms), .awake);
+                                // The header of a message that was already received is not in `s.in` anymore.
+                                while (select.cancel()) |event| switch (event) {
+                                    .message => |message| pending_message = message catch continue,
+                                    .fs_event => {},
+                                };
+                                if (pending_message) |header| {
+                                    if (header.tag == .exit) return cleanExit(io, &scanned_config);
+                                }
                                 continue :configure;
                             },
                             else => |e| fatal("file watching failed: {t}", .{e}),
@@ -4058,6 +4072,12 @@ fn installSymLinksInner(
     // libfoo.so to libfoo.so.1
     name_only_path.root_dir.handle.symLinkAtomic(io, filename_major_only, name_only_path.sub_path, .{}) catch |err|
         return step.fail(maker, "failed symlinking {f} to {s}: {t}", .{ name_only_path, filename_major_only, err });
+}
+
+fn receiveMessage(s: *Server) Reader.Error!Client.Message.Header {
+    // If this gets canceled, the part of the header that has arrived stays in the buffer.
+    try s.in.fill(@sizeOf(Client.Message.Header));
+    return s.receiveMessage();
 }
 
 fn cleanExit(io: Io, scanned_config: *const ScannedConfig) void {
