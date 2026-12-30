@@ -277,6 +277,13 @@ jobs:
           cd test/standalone/musl_start
           ZIG_LIB_DIR="$GITHUB_WORKSPACE/lib" "$RUNNER_TEMP/stage3/bin/zig" build test -Dqemu-user-static
 
+      # QEMU before 10.1 writes more than Linux does, which overwrote the stack of programs.
+      - name: Run a test for a syscall on mips
+        if: *after-setup
+        run: |
+          "$RUNNER_TEMP/stage3/bin/zig" test --zig-lib-dir lib -fllvm -target mips-linux-musleabihf \
+            --test-filter "rt_sigaction writes nothing" lib/std/std.zig --test-cmd qemu-mips-static --test-cmd-bin
+
       # One of the programs needs a shared musl.
       - name: Run programs with musl and the thread sanitizer
         if: *after-setup
