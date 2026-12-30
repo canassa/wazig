@@ -495,6 +495,15 @@ pub fn resolveRelocs(self: *ZigObject, macho_file: *MachO) !void {
         atom.resolveRelocs(macho_file, code) catch |err| {
             switch (err) {
                 error.ResolveFailed => {},
+                error.Overflow => {
+                    var msg = try diags.addErrorWithNotes(1);
+                    try msg.addMsg("'{s}' uses a symbol that is too far away", .{atom.getName(macho_file)});
+                    switch (macho_file.getTarget().cpu.arch) {
+                        .aarch64 => msg.addNote("code of the self-hosted backend reaches functions within 128 MiB and data within 4 GiB; for calls, '-fllvm' has no such limit", .{}),
+                        else => msg.addNote("a program can have up to 2 GiB of code and data", .{}),
+                    }
+                    return error.AlreadyReported;
+                },
                 else => |e| return diags.fail("failed to resolve relocations: {s}", .{@errorName(e)}),
             }
             has_error = true;
