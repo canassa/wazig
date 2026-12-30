@@ -81,10 +81,11 @@ pub fn load(gpa: Allocator, io: Io, path: []const u8, arch: std.Target.Cpu.Arch)
     // This map is temporary; it is used only to detect duplicates here. This is
     // necessary because we prefer to use STAB ("symbolic debugging table") symbols,
     // but they might not be present, so we track normal symbols too.
-    // Indices match 1-1 with those of `symbols`.
-    var symbol_names: std.array_hash_map.String(void) = .empty;
-    defer symbol_names.deinit(gpa);
-    try symbol_names.ensureUnusedCapacity(gpa, symtab.nsyms);
+    // The keys are addresses, because the objects of a program can have different local
+    // symbols with the same name. Indices match 1-1 with those of `symbols`.
+    var symbol_addrs: std.array_hash_map.Auto(u64, void) = .empty;
+    defer symbol_addrs.deinit(gpa);
+    try symbol_addrs.ensureUnusedCapacity(gpa, symtab.nsyms);
 
     var ofile: u32 = undefined;
     var last_sym: Symbol = undefined;
@@ -109,8 +110,7 @@ pub fn load(gpa: Allocator, io: Io, path: []const u8, arch: std.Target.Cpu.Arch)
             switch (sym.n_type.bits.type) {
                 .undf, .pbud, .indr, .abs, _ => continue,
                 .sect => {
-                    const name = std.mem.sliceTo(strings[sym.n_strx..], 0);
-                    const gop = symbol_names.getOrPutAssumeCapacity(name);
+                    const gop = symbol_addrs.getOrPutAssumeCapacity(sym.n_value);
                     if (!gop.found_existing) {
                         assert(gop.index == symbols.items.len);
                         symbols.appendAssumeCapacity(.{
@@ -166,7 +166,7 @@ pub fn load(gpa: Allocator, io: Io, path: []const u8, arch: std.Target.Cpu.Arch)
                 },
                 .fun_size => {
                     if (last_sym.strx != 0) {
-                        appendStabSymbol(&symbols, &symbol_names, strings, last_sym);
+                        appendStabSymbol(&symbols, &symbol_addrs, last_sym);
                     }
                     last_sym = .{
                         .strx = sym.n_strx,
@@ -181,7 +181,7 @@ pub fn load(gpa: Allocator, io: Io, path: []const u8, arch: std.Target.Cpu.Arch)
                 .fun_size => {
                     state = .ensym;
                     if (last_sym.strx != 0) {
-                        appendStabSymbol(&symbols, &symbol_names, strings, last_sym);
+                        appendStabSymbol(&symbols, &symbol_addrs, last_sym);
                     }
                 },
                 else => return error.InvalidMachO,
@@ -194,7 +194,7 @@ pub fn load(gpa: Allocator, io: Io, path: []const u8, arch: std.Target.Cpu.Arch)
                 .fun_size => {
                     state = .oso_close;
                     if (last_sym.strx != 0) {
-                        appendStabSymbol(&symbols, &symbol_names, strings, last_sym);
+                        appendStabSymbol(&symbols, &symbol_addrs, last_sym);
                     }
                 },
                 else => return error.InvalidMachO,
@@ -369,12 +369,10 @@ test {
 
 fn appendStabSymbol(
     symbols: *std.ArrayList(Symbol),
-    symbol_names: *std.array_hash_map.String(void),
-    strings: []const u8,
+    symbol_addrs: *std.array_hash_map.Auto(u64, void),
     last_sym: Symbol,
 ) void {
-    const name = std.mem.sliceTo(strings[last_sym.strx..], 0);
-    const gop = symbol_names.getOrPutAssumeCapacity(name);
+    const gop = symbol_addrs.getOrPutAssumeCapacity(last_sym.addr);
     if (!gop.found_existing) {
         assert(gop.index == symbols.items.len);
         symbols.appendAssumeCapacity(last_sym);
@@ -475,6 +473,8 @@ fn loadOFile(gpa: Allocator, io: Io, o_file_name: []const u8) !OFile {
         const ar_magic = ar_reader.take(8) catch return error.InvalidMachO;
         if (!std.mem.eql(u8, ar_magic, "!<arch>\n")) return error.InvalidMachO;
         while (true) {
+            // A member of odd size is followed by a padding byte.
+            ar_reader.discardAll(ar_reader.seek % 2) catch return error.MissingDebugInfo;
             if (ar_reader.seek == ar_reader.buffer.len) return error.MissingDebugInfo;
 
             const raw_name = ar_reader.takeArray(16) catch return error.InvalidMachO;
@@ -540,6 +540,8 @@ fn loadOFile(gpa: Allocator, io: Io, o_file_name: []const u8) !OFile {
         var sym = sym_raw;
         if (builtin.cpu.arch.endian() != .little) std.mem.byteSwapAllFields(macho.nlist_64, &sym);
         if (sym.n_strx == 0) continue;
+        // The debug map of objects that were linked into this one. Their debug info is elsewhere.
+        if (sym.n_type.bits.is_stab != 0) continue;
         switch (sym.n_type.bits.type) {
             .undf => continue, // includes tentative symbols
             .abs => continue,
@@ -550,7 +552,8 @@ fn loadOFile(gpa: Allocator, io: Io, o_file_name: []const u8) !OFile {
             @as([]const u8, sym_name),
             @as(OFile.SymbolAdapter, .{ .strtab = strtab, .symtab_raw = symtab_raw }),
         );
-        if (gop.found_existing) return error.InvalidMachO;
+        // Those objects can have local symbols with the same names, after the symbols of this one.
+        if (gop.found_existing) continue;
         gop.key_ptr.* = @intCast(sym_index);
     }
 

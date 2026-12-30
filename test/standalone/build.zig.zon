@@ -270,6 +270,9 @@
         .elf_section_arrays = .{
             .path = "elf_section_arrays",
         },
+        .macho_debug_info = .{
+            .path = "macho_debug_info",
+        },
         .run_args = .{
             .path = "run_args",
         },

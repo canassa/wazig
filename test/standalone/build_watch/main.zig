@@ -227,7 +227,7 @@ fn writeMachOSources(io: Io, arena: std.mem.Allocator, version: usize) !void {
 }
 
 /// Whether all files in `zig-out` have the texts of this version. The library and the object also need
-/// the name of the function that they call.
+/// the name of the function that they call, and debug info.
 fn wasInstalled(io: Io, arena: std.mem.Allocator, version: usize, tenths: usize) !bool {
     const library = try arena.print("library version {d}", .{version});
     const object = try arena.print("object version {d}", .{version});
@@ -251,13 +251,34 @@ fn wasInstalled(io: Io, arena: std.mem.Allocator, version: usize, tenths: usize)
             };
             defer std.heap.page_allocator.free(data);
             for (texts) |text| if (std.mem.find(u8, data, text) == null) continue :next;
-            if (std.mem.endsWith(u8, path, "-app") and segmentsOverlap(data)) {
+            if (!std.mem.endsWith(u8, path, "-app")) continue;
+            if (segmentsOverlap(data)) {
                 try fail(io, arena, try arena.print("the segments of {s} overlap", .{path}));
             }
+            const arch: std.Target.Cpu.Arch = if (std.mem.find(u8, path, "x86_64") != null) .x86_64 else .aarch64;
+            // `std.debug.MachOFile` does not support Windows.
+            if (builtin.os.tag != .windows and !hasDebugInfo(io, path, arch)) continue :next;
         }
         return true;
     }
     return false;
+}
+
+/// Whether the debug info of the library and the object, which the linker leaves there, has their
+/// functions at the right addresses.
+fn hasDebugInfo(io: Io, path: []const u8, arch: std.Target.Cpu.Arch) bool {
+    const gpa = std.heap.page_allocator;
+    var app: std.debug.MachOFile = std.debug.MachOFile.load(gpa, io, path, arch) catch return false;
+    defer app.deinit(gpa);
+    for ([_][]const u8{ "_library", "_object" }) |name| {
+        const address = for (app.symbols) |symbol| {
+            if (std.mem.eql(u8, std.mem.sliceTo(app.strings[symbol.strx..], 0), name)) break symbol.addr;
+        } else return false;
+        const dwarf, const object_address = app.getDwarfForAddress(gpa, io, address) catch return false;
+        const found = dwarf.getSymbolName(object_address) orelse return false;
+        if (!std.mem.eql(u8, found, name[1..])) return false;
+    }
+    return true;
 }
 
 /// Also returns true if they are not in the order of their addresses, which macOS does not accept.
