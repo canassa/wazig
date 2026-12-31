@@ -190,9 +190,25 @@ pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link
             try outdated.put(gpa, dep.ptr(pool).depender, {});
         }
     }
-    for (outdated.keys()) |index| try pool.update(pt, user, index);
+    for (outdated.keys()) |index| {
+        if (!isReplaced(&pt.zcu.intern_pool, index.val(pool))) try pool.update(pt, user, index);
+    }
     try pool.flushPending(pt, user);
     pool.changed_containers.clearRetainingCapacity();
+}
+
+/// The debug info of a named type belongs to its declaration. If that has another value now, the old type must not
+/// overwrite what the new one has written.
+fn isReplaced(ip: *const InternPool, val: InternPool.Index) bool {
+    const name_nav = switch (ip.indexToKey(val)) {
+        .struct_type => ip.loadStructType(val).name_nav,
+        .union_type => ip.loadUnionType(val).name_nav,
+        .enum_type => ip.loadEnumType(val).name_nav,
+        .opaque_type => ip.loadOpaqueType(val).name_nav,
+        else => return false,
+    }.unwrap() orelse return false;
+    const resolved = ip.getNav(name_nav).resolved orelse return false;
+    return resolved.value != .none and resolved.value != val;
 }
 
 /// After this is called, there may be a constant for which debug information (complete or not) has
