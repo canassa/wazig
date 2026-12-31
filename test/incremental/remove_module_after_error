@@ -1,0 +1,85 @@
+#exe {
+--dep foo -Mroot=main.zig
+-Mfoo=foo.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    try print(1);
+}
+
+fn print(value: u32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{value});
+}
+#}
+#write foo.zig {
+pub noinline fn call(x: u32) u32 {
+    return x *% 3;
+}
+#}
+#update
+#check stdout {
+1
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    try print(@import("foo").call(1));
+    missing();
+}
+
+fn print(value: u32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{value});
+}
+#}
+#update {
+import a module for the first time in an update with an error#}
+#check errors {
+main.zig:5:5: error: use of undeclared identifier 'missing'
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    try print(2);
+}
+
+fn print(value: u32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{value});
+}
+#}
+#update {
+remove the only import of the module#}
+#check stdout {
+2
+#}
+
+#write main.zig {
+const std = @import("std");
+
+pub fn main() !void {
+    try print(@import("foo").call(1));
+}
+
+fn print(value: u32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d}\n", .{value});
+}
+#}
+#update {
+import the module again#}
+#check stdout {
+3
+#}

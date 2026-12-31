@@ -10387,8 +10387,13 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
         const ui: Dwarf.Unit.Index = @fromBackingInt(@intCast(unit_index));
         const unit = ui.get(&elf.dwarf);
         if (unit.debug_info_header_ni == .none) continue;
-        var dih_nw: MappedFile.Node.Writer = undefined;
+        // What is in a unit that is not alive any more stays valid, and other units can still refer to it.
+        if (!unit.alive) continue;
         const debug_info_header_ni = unit.debug_info_header_ni.unwrap().?;
+        // The new header has no length yet, and its relocations are not applied.
+        try unit.debug_info_ni.unwrap().?.nextMoved(gpa, &elf.mf);
+        try debug_info_header_ni.moved(gpa, &elf.mf);
+        var dih_nw: MappedFile.Node.Writer = undefined;
         debug_info_header_ni.writer(gpa, &elf.mf, &dih_nw);
         defer dih_nw.deinit();
         elf.resetNodeRelocs(debug_info_header_ni);
@@ -10403,8 +10408,9 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
 fn flushFiles(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     if (elf.shndx.debug_line != .UNDEF) for (elf.dwarf.units) |*unit| {
+        // The unit may not be alive any more, if the updates since it changed had errors. Its debug information
+        // stays, so it still needs the line table.
         if (!unit.cleanDebugLineHeaderChanged()) continue;
-        assert(unit.alive);
         const debug_line_header_ni = unit.debug_line_header_ni.unwrap().?;
         try debug_line_header_ni.parent(&elf.mf).unwrap().?.nextMoved(gpa, &elf.mf);
         try debug_line_header_ni.moved(gpa, &elf.mf);
