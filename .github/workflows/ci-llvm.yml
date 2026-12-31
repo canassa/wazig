@@ -143,6 +143,28 @@ jobs:
       - name: Test it like a release
         run: python3 scripts/smoke_release.py "$RUNNER_TEMP/stage3" --flavor wazig --version "$VERSION"
 
+  cli:
+    name: "Temporary: test-cli and image base"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+
+      - *download
+
+      - *setup
+
+      - name: test-cli
+        run: ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3/bin/zig" build test-cli --summary all -Dversion-string="$VERSION"
+
+      - name: image base
+        if: ${{ !cancelled() }}
+        run: |
+          cd test/standalone/elf2
+          "$RUNNER_TEMP/stage3/bin/zig" build-exe image_base.zig --zig-lib-dir ../../../lib -target x86_64-linux -fno-llvm -fnew-linker --image-base 0x10000000
+          ./image_base
+
   standalone:
     name: "Test LLVM Compiler: standalone, ${{ matrix.group }}"
     needs: build
