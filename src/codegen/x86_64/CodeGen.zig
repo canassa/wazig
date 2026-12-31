@@ -101936,7 +101936,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const struct_field = cg.air.extraData(Air.StructField, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{struct_field.struct_operand});
-                try ops[0].toOffset(@intCast(codegen.fieldOffset(
+                try ops[0].toFieldOffset(@intCast(codegen.fieldOffset(
                     cg.typeOf(struct_field.struct_operand),
                     ty_pl.ty,
                     struct_field.field_index,
@@ -101951,7 +101951,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             => |air_tag| {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                try ops[0].toOffset(@intCast(codegen.fieldOffset(
+                try ops[0].toFieldOffset(@intCast(codegen.fieldOffset(
                     cg.typeOf(ty_op.operand),
                     ty_op.ty,
                     switch (air_tag) {
@@ -171425,7 +171425,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const field_parent_ptr = cg.air.extraData(Air.FieldParentPtr, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{field_parent_ptr.field_ptr});
-                try ops[0].toOffset(-@as(i32, @intCast(codegen.fieldOffset(
+                try ops[0].toFieldOffset(-@as(i64, @intCast(codegen.fieldOffset(
                     ty_pl.ty,
                     cg.typeOf(field_parent_ptr.field_ptr),
                     field_parent_ptr.field_index,
@@ -183385,6 +183385,15 @@ const Temp = struct {
         const new_temp = try temp.getOffset(off, cg);
         try temp.die(cg);
         temp.* = new_temp;
+    }
+
+    /// `off` is the offset of a field, which can be almost 4 GiB.
+    fn toFieldOffset(temp: *Temp, off: i64, cg: *CodeGen) InnerError!void {
+        // Up to here, a displacement still has room for the offset of the base and for one within the field.
+        if (@abs(off) <= 1 << 30) return temp.toOffset(@intCast(off), cg);
+        var far = try cg.tempInit(.usize, .{ .immediate = @bitCast(off) });
+        try temp.toElemPtr(&far, .@"1", cg);
+        try far.die(cg);
     }
 
     /// Adds `index * scale` to a pointer with a single `lea`.
