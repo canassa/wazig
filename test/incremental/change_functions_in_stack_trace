@@ -1,6 +1,5 @@
 #skip x86_64-linux-musl-incremental-cbe-old-nopic
 #skip x86_64-linux-none-incremental-llvm-lld-nopic
-#skip x86_64-linux-none-incremental-selfhosted-new-nopic
 #skip aarch64-macos-incremental-selfhosted-old-pie
 #skip wasm32-wasi-none-incremental-selfhosted-old-nopic
 #skip wasm32-wasi-none-incremental-llvm-old-nopic
@@ -45,11 +44,22 @@ pub noinline fn trace() !void {
 }
 
 pub fn main() !void {
+    openable();
     try other.first();
 }
 
 comptime {
     _ = @import("import.zig");
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    if (@import("builtin").os.tag != .linux) return;
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
 }
 #}
 
@@ -87,7 +97,7 @@ pub noinline fn first() !void {
 #check stdout {
 inlined other.zig:4
 first other.zig:8
-main main.zig:32
+main main.zig:33
 #}
 
 #write other.zig {
@@ -109,7 +119,7 @@ move functions to other lines#}
 #check stdout {
 inlined other.zig:7
 first other.zig:11
-main main.zig:32
+main main.zig:33
 #}
 
 #write other.zig {
@@ -147,7 +157,7 @@ make a function much larger, and call functions of a new file#}
 call third.zig:6
 last third.zig:12
 first other.zig:10
-main main.zig:32
+main main.zig:33
 #}
 
 #write import.zig {
@@ -161,7 +171,7 @@ import a module with another "builtin" module, without a change to any function#
 call third.zig:6
 last third.zig:12
 first other.zig:10
-main main.zig:32
+main main.zig:33
 #}
 
 #write other.zig {
@@ -177,7 +187,7 @@ call a function of the module#}
 inner module/sub/file.zig:6
 call module/sub/file.zig:2
 first other.zig:4
-main main.zig:32
+main main.zig:33
 #}
 
 #write import.zig {
@@ -199,7 +209,7 @@ remove the only import of the module, and use another file#}
 #check stdout {
 call fourth.zig:2
 first other.zig:4
-main main.zig:32
+main main.zig:33
 #}
 
 #write other.zig {
@@ -215,7 +225,7 @@ import the module again#}
 inner module/sub/file.zig:6
 call module/sub/file.zig:2
 first other.zig:4
-main main.zig:32
+main main.zig:33
 #}
 
 #write module/sub/inner.zig {
@@ -243,7 +253,7 @@ move the file to another module, and use another file#}
 #check stdout {
 call fifth.zig:2
 first other.zig:4
-main main.zig:32
+main main.zig:33
 #}
 
 #write module/module.zig {
@@ -264,5 +274,5 @@ move the file back#}
 inner module/sub/file.zig:6
 call module/sub/file.zig:2
 first other.zig:4
-main main.zig:32
+main main.zig:33
 #}
