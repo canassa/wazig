@@ -18,6 +18,17 @@ pub const PackageId = struct {
     name: []const u8,
     /// Optional `@<semver>` suffix as raw text (e.g. `0.1.0`).
     version: ?[]const u8 = null,
+
+    pub fn eql(a: PackageId, b: PackageId) bool {
+        if (!std.mem.eql(u8, a.namespace, b.namespace) or !std.mem.eql(u8, a.name, b.name)) return false;
+        const a_version = a.version orelse return b.version == null;
+        return std.mem.eql(u8, a_version, b.version orelse return false);
+    }
+
+    pub fn format(id: PackageId, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s}:{s}", .{ id.namespace, id.name });
+        if (id.version) |version| try w.print("@{s}", .{version});
+    }
 };
 
 pub const InterfaceRef = struct {
@@ -45,6 +56,15 @@ pub const Type = union(enum) {
     char,
     string,
     list: *const Type,
+    /// `list<T, N>`, a list that always has `len` elements.
+    fixed_list: struct {
+        element: *const Type,
+        len: u32,
+    },
+    map: struct {
+        key: *const Type,
+        value: *const Type,
+    },
     option: *const Type,
     result: struct {
         ok: ?*const Type,
@@ -199,6 +219,9 @@ pub const WorldExtern = union(enum) {
     /// `import pkg:name/iface@semver;` — an interface ref import.
     interface_ref: struct {
         docs: []const u8 = "",
+        /// The name in `import name: iface;`. The world can have the same interface under
+        /// several names.
+        name: ?[]const u8 = null,
         ref: InterfaceRef,
     },
 };
@@ -219,8 +242,26 @@ pub const World = struct {
 pub const TopLevelItem = union(enum) {
     interface: Interface,
     world: World,
-    /// `use pkg:name/iface.{a, b};` at the package level.
-    use: Use,
+    /// `use pkg:name/iface as name;` outside of interfaces and worlds. The parser has already
+    /// replaced the name where it is used.
+    use: TopLevelUse,
+
+    pub fn name(item: TopLevelItem) []const u8 {
+        return switch (item) {
+            .use => |use| use.visibleName(),
+            inline else => |definition| definition.name,
+        };
+    }
+};
+
+/// Gives an interface a name in the rest of the file.
+pub const TopLevelUse = struct {
+    from: InterfaceRef,
+    rename: ?[]const u8 = null,
+
+    pub fn visibleName(use: TopLevelUse) []const u8 {
+        return use.rename orelse use.from.name;
+    }
 };
 
 pub const Document = struct {
@@ -234,3 +275,27 @@ pub const Document = struct {
     /// One of the WASI packages that come with the compiler, see `wasi_canon.zig`.
     is_bundled: bool = false,
 };
+
+/// Returns a copy of `items` with all references to interfaces replaced by what `ctx.map` returns.
+pub fn mapInterfaceItems(arena: std.mem.Allocator, items: []const InterfaceItem, ctx: anytype) error{OutOfMemory}![]const InterfaceItem {
+    const out = try arena.dupe(InterfaceItem, items);
+    for (out) |*item| if (item.* == .use) {
+        item.use.from = ctx.map(item.use.from);
+    };
+    return out;
+}
+
+/// Like `mapInterfaceItems`. The target of an `include` is a world, so it stays.
+pub fn mapWorldItem(arena: std.mem.Allocator, item: WorldItem, ctx: anytype) error{OutOfMemory}!WorldItem {
+    var out = item;
+    switch (out) {
+        .import, .@"export" => |*ext| switch (ext.*) {
+            .interface_ref => |*interface| interface.ref = ctx.map(interface.ref),
+            .named_interface => |*interface| interface.items = try mapInterfaceItems(arena, interface.items, ctx),
+            .named_func => {},
+        },
+        .use => |*use| use.from = ctx.map(use.from),
+        .type, .include => {},
+    }
+    return out;
+}

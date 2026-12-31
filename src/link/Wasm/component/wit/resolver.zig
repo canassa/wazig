@@ -11,7 +11,7 @@
 //! ```
 //!
 //! Parsing is one-AST-per-package (each `*.wit` directory is
-//! concatenated into a single source for a single `parser.parse` call).
+//! combined into a single source for a single `parser.parse` call).
 //! The resolver keeps the parsed docs around and lets
 //! `metadata_encode.encodeWorldFromResolver` look up qualified
 //! interface references across the package set.
@@ -28,96 +28,6 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const wasi_canon = @import("wasi_canon.zig");
-
-pub const ResolveError = parser.ParseError || error{
-    /// File or directory IO failure during deps walk.
-    FileSystemError,
-    /// `<root>` not found, or `<root>/deps/<entry>` not a recognized
-    /// shape (file or directory).
-    InvalidLayout,
-    /// A `*.wit` file under `<root>` was empty.
-    EmptyWit,
-    /// Two or more files in the same directory carry differing
-    /// `package <ns>:<name>[@<ver>];` declarations.
-    PackageDeclConflict,
-    /// No file in the directory carries a `package <ns>:<name>;`
-    /// declaration — qualified-name resolution would fail.
-    NoPackageDeclInDirectory,
-};
-
-/// Optional diagnostic populated by the resolver on errors that
-/// have a path-level explanation. Mirrors `parser.ParseDiagnostic`
-/// but uses file paths instead of byte spans.
-pub const ResolveDiagnostic = struct {
-    msg: []const u8 = "",
-    path: []const u8 = "",
-    path2: []const u8 = "",
-};
-
-/// Lightweight scanner: returns the byte range `[start, end)` of
-/// the first `package <ns>:<name>[@<ver>];` declaration in `buf`,
-/// skipping only leading whitespace, `//` / `///` line comments,
-/// `/* … */` block comments, and `@<id>(<args>?)` annotations
-/// before the decl. Returns null if no leading decl is found
-/// (the file may still contain `package` mid-stream, but that's
-/// not a top-level decl).
-pub fn scanForPackageDecl(buf: []const u8) ?struct { start: usize, end: usize } {
-    var i: usize = 0;
-    while (i < buf.len) {
-        const c = buf[i];
-        switch (c) {
-            ' ', '\t', '\r', '\n' => i += 1,
-            '/' => {
-                if (i + 1 >= buf.len) return null;
-                if (buf[i + 1] == '/') {
-                    while (i < buf.len and buf[i] != '\n') i += 1;
-                } else if (buf[i + 1] == '*') {
-                    i += 2;
-                    while (i + 1 < buf.len and !(buf[i] == '*' and buf[i + 1] == '/')) i += 1;
-                    if (i + 1 < buf.len) i += 2;
-                } else {
-                    return null;
-                }
-            },
-            '@' => {
-                // Skip annotation: `@` <id> `(<balanced parens>)`?
-                i += 1;
-                // skip id chars
-                while (i < buf.len and isIdentChar(buf[i])) i += 1;
-                // skip optional `( ... )`
-                while (i < buf.len and (buf[i] == ' ' or buf[i] == '\t' or buf[i] == '\r' or buf[i] == '\n')) i += 1;
-                if (i < buf.len and buf[i] == '(') {
-                    var depth: usize = 1;
-                    i += 1;
-                    while (i < buf.len and depth > 0) : (i += 1) {
-                        if (buf[i] == '(') depth += 1;
-                        if (buf[i] == ')') depth -= 1;
-                    }
-                }
-            },
-            'p' => {
-                // Look for `package ` literal.
-                if (i + 8 <= buf.len and std.mem.eql(u8, buf[i .. i + 8], "package ")) {
-                    const decl_start = i;
-                    // Advance until the next `;` or end of buf.
-                    while (i < buf.len and buf[i] != ';') : (i += 1) {
-                        // A nested package, `package <id> { … }`.
-                        if (buf[i] == '{') return null;
-                    }
-                    if (i >= buf.len) return null;
-                    return .{ .start = decl_start, .end = i + 1 };
-                }
-                return null;
-            },
-            else => return null,
-        }
-    }
-    return null;
-}
-
-fn isIdentChar(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_';
-}
 
 pub const Resolver = struct {
     /// The "main" parsed doc — the package the world being embedded
@@ -157,47 +67,35 @@ pub const Resolver = struct {
     /// contain the named interface. Same package matched (relaxed
     /// version compare) as `findInterfaceWithPkg`.
     pub fn findInterfaceWithPkgCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?Lookup {
-        if (ref.package == null) {
-            if (ctx_pkg) |cp| {
-                if (self.main.package) |mp| {
-                    if (packageMatches(mp, cp)) {
-                        if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-                    }
-                }
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, cp)) {
-                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                        }
-                    }
-                }
-                // Fall through to the original main-only lookup.
-            }
-            if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-            if (self.main.package) |mp| {
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, mp)) {
-                            if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                        }
-                    }
-                }
-            }
-            return null;
-        }
+        return self.find(Lookup, ref, ctx_pkg, lookupInDoc);
+    }
 
-        const target_pkg = ref.package.?;
-        if (self.main.package) |mp| {
-            if (packageMatches(mp, target_pkg)) {
-                if (lookupInDoc(self.main, ref.name)) |hit| return hit;
-            }
-        }
-        for (self.deps) |dep| {
-            if (dep.package) |dp| {
-                if (packageMatches(dp, target_pkg)) {
-                    if (lookupInDoc(dep, ref.name)) |hit| return hit;
-                }
-            }
+    /// Looks up an interface or a world.
+    fn find(
+        self: Resolver,
+        comptime T: type,
+        ref: ast.InterfaceRef,
+        ctx_pkg: ?ast.PackageId,
+        comptime findInDoc: fn (ast.Document, []const u8) ?T,
+    ) ?T {
+        if (ref.package) |pkg| return self.findInPackage(T, pkg, ref.name, findInDoc);
+        if (ctx_pkg) |pkg| if (self.findInPackage(T, pkg, ref.name, findInDoc)) |hit| return hit;
+        if (findInDoc(self.main, ref.name)) |hit| return hit;
+        return self.findInPackage(T, self.main.package orelse return null, ref.name, findInDoc);
+    }
+
+    fn findInPackage(
+        self: Resolver,
+        comptime T: type,
+        pkg: ast.PackageId,
+        name: []const u8,
+        comptime findInDoc: fn (ast.Document, []const u8) ?T,
+    ) ?T {
+        for ([_]Match{ .exact, .relaxed }) |match| {
+            if (documentMatches(self.main, pkg, match)) if (findInDoc(self.main, name)) |hit| return hit;
+            for (self.deps) |dep| if (documentMatches(dep, pkg, match)) {
+                if (findInDoc(dep, name)) |hit| return hit;
+            };
         }
         return null;
     }
@@ -257,49 +155,7 @@ pub const Resolver = struct {
     }
 
     pub fn findWorldCtx(self: Resolver, ref: ast.InterfaceRef, ctx_pkg: ?ast.PackageId) ?WorldLookup {
-        if (ref.package == null) {
-            if (ctx_pkg) |cp| {
-                if (self.main.package) |mp| {
-                    if (packageMatches(mp, cp)) {
-                        if (findWorldInDoc(self.main, ref.name)) |w| return .{ .world = w, .pkg = mp };
-                    }
-                }
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, cp)) {
-                            if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                        }
-                    }
-                }
-            }
-            if (findWorldInDoc(self.main, ref.name)) |w| {
-                return .{ .world = w, .pkg = self.main.package orelse return null };
-            }
-            if (self.main.package) |mp| {
-                for (self.deps) |dep| {
-                    if (dep.package) |dp| {
-                        if (packageMatches(dp, mp)) {
-                            if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                        }
-                    }
-                }
-            }
-            return null;
-        }
-        const target_pkg = ref.package.?;
-        if (self.main.package) |mp| {
-            if (packageMatches(mp, target_pkg)) {
-                if (findWorldInDoc(self.main, ref.name)) |w| return .{ .world = w, .pkg = mp };
-            }
-        }
-        for (self.deps) |dep| {
-            if (dep.package) |dp| {
-                if (packageMatches(dp, target_pkg)) {
-                    if (findWorldInDoc(dep, ref.name)) |w| return .{ .world = w, .pkg = dp };
-                }
-            }
-        }
-        return null;
+        return self.find(WorldLookup, ref, ctx_pkg, findWorldInDoc);
     }
 
     pub const WorldLookup = struct {
@@ -308,9 +164,10 @@ pub const Resolver = struct {
     };
 };
 
-fn findWorldInDoc(doc: ast.Document, name: []const u8) ?ast.World {
+fn findWorldInDoc(doc: ast.Document, name: []const u8) ?Resolver.WorldLookup {
     for (doc.items) |it| {
-        if (it == .world and std.mem.eql(u8, it.world.name, name)) return it.world;
+        if (it == .world and std.mem.eql(u8, it.world.name, name))
+            return .{ .world = it.world, .pkg = doc.package orelse return null };
     }
     return null;
 }
@@ -376,6 +233,10 @@ const TypeScope = struct {
         return switch (a_type) {
             .bool, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f32, .f64, .char, .string, .error_context => true,
             .list => |element| a.sameType(element.*, b, b_type.list.*, depth - 1),
+            .fixed_list => |list| list.len == b_type.fixed_list.len and
+                a.sameType(list.element.*, b, b_type.fixed_list.element.*, depth - 1),
+            .map => |map| a.sameType(map.key.*, b, b_type.map.key.*, depth - 1) and
+                a.sameType(map.value.*, b, b_type.map.value.*, depth - 1),
             .option => |payload| a.sameType(payload.*, b, b_type.option.*, depth - 1),
             .result => |result| a.sameOptionalType(result.ok, b, b_type.result.ok, depth - 1) and
                 a.sameOptionalType(result.err, b, b_type.result.err, depth - 1),
@@ -455,129 +316,91 @@ fn packageMatches(have: ast.PackageId, want: ast.PackageId) bool {
     return std.mem.eql(u8, have_v, want_v);
 }
 
+/// The WIT of the user can have a package with several versions and without one, so `exact` is tried
+/// before `relaxed`. A package of the user is preferred to a bundled one, also if it has no version.
+const Match = enum { exact, relaxed };
+
+fn documentMatches(doc: ast.Document, want: ast.PackageId, match: Match) bool {
+    const have = doc.package orelse return false;
+    if (!packageMatches(have, want)) return false;
+    return switch (match) {
+        .exact => !doc.is_bundled and (have.version == null) == (want.version == null),
+        .relaxed => true,
+    };
+}
+
 // ── source combiner ─────────────────────────────────────────────────────────
 
-/// Describe a `*.wit` source. `path` is informational only (used in
-/// error messages); the source text drives parsing.
+/// A `*.wit` source. `path` is only used in error messages.
 pub const WitSource = struct {
     path: []const u8,
     text: []const u8,
 };
 
-/// Result of combining one package's `.wit` files: the concatenated
-/// source buffer and the member file paths in emit order (caller frees
-/// both).
-pub const CombinedWit = struct { text: []u8, paths: [][]const u8 };
+/// What is around the path of a file in a combined source. Neither paths nor WIT can have a NUL.
+const path_start = "\x00wit\x00";
+const path_end = "\x00";
 
-/// Combine multiple `.wit` files belonging to a single package into one
-/// parser-digestible source. `sources` should be sorted by file name
-/// for deterministic output.
-///
-/// Canonical WIT directories carry a single `package <id>;` declaration
-/// inherited by every sibling file. We require the set contain exactly
-/// one DISTINCT decl (`PackageDeclConflict` on mismatch,
-/// `NoPackageDeclInDirectory` if none), emit the decl-bearing file
-/// first (decl intact), then the rest with any duplicate decl stripped.
-///
-/// `dir_label` is used only in the `NoPackageDeclInDirectory`
-/// diagnostic. Returns the concatenated buffer and the file paths in
-/// emit order (caller frees both). Empty `sources` → `text.len == 0`.
-pub fn combineWitSources(
-    alloc: Allocator,
-    sources: []const WitSource,
-    dir_label: []const u8,
-    diag: ?*ResolveDiagnostic,
-) ResolveError!CombinedWit {
-    if (sources.len == 0) {
-        return .{ .text = try alloc.alloc(u8, 0), .paths = try alloc.alloc([]const u8, 0) };
-    }
-
-    const Scan = struct { has_pkg: bool, start: usize, end: usize };
-    const scans = try alloc.alloc(Scan, sources.len);
-    defer alloc.free(scans);
-
-    var canonical_decl: ?[]const u8 = null;
-    var canonical_path: []const u8 = "";
-    var first_decl_idx: ?usize = null;
-    for (sources, 0..) |src, i| {
-        scans[i] = .{ .has_pkg = false, .start = 0, .end = 0 };
-        if (scanForPackageDecl(src.text)) |range| {
-            scans[i] = .{ .has_pkg = true, .start = range.start, .end = range.end };
-            const decl_text = std.mem.trim(u8, src.text[range.start..range.end], " \t\r\n");
-            if (canonical_decl) |canon| {
-                if (!std.mem.eql(u8, canon, decl_text)) {
-                    if (diag) |d| d.* = .{
-                        .msg = "files in the same WIT directory have differing `package` decls",
-                        .path = canonical_path,
-                        .path2 = src.path,
-                    };
-                    return error.PackageDeclConflict;
-                }
-            } else {
-                canonical_decl = decl_text;
-                canonical_path = src.path;
-                first_decl_idx = i;
-            }
-        }
-    }
-
-    if (first_decl_idx == null) {
-        if (diag) |d| d.* = .{
-            .msg = "no `package <ns>:<name>[@<ver>];` decl found in any file under this directory",
-            .path = dir_label,
-        };
-        return error.NoPackageDeclInDirectory;
-    }
-
+/// Combines the `.wit` files of a package to one source for `parser.parse`. Use it for a single file,
+/// too, so that `locate` knows its path.
+pub fn combineWitSources(gpa: Allocator, sources: []const WitSource) Allocator.Error![]u8 {
     var combined: std.ArrayList(u8) = .empty;
-    errdefer combined.deinit(alloc);
-    var paths: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (paths.items) |p| alloc.free(p);
-        paths.deinit(alloc);
+    errdefer combined.deinit(gpa);
+    for (sources) |source| {
+        for ([_][]const u8{ path_start, source.path, path_end, source.text }) |part| try combined.appendSlice(gpa, part);
     }
-
-    // Emit order: the package-bearing file first (decl intact), then
-    // every other file in alphabetical order with any duplicate decl
-    // stripped.
-    const first = first_decl_idx.?;
-    {
-        const src = sources[first];
-        try combined.appendSlice(alloc, src.text);
-        try combined.append(alloc, '\n');
-        try paths.append(alloc, try alloc.dupe(u8, src.path));
-    }
-    for (sources, 0..) |src, i| {
-        if (i == first) continue;
-        try paths.append(alloc, try alloc.dupe(u8, src.path));
-        if (scans[i].has_pkg) {
-            // Strip the duplicate decl; keep surrounding content.
-            try combined.appendSlice(alloc, src.text[0..scans[i].start]);
-            try combined.appendSlice(alloc, src.text[scans[i].end..]);
-        } else {
-            try combined.appendSlice(alloc, src.text);
-        }
-        try combined.append(alloc, '\n');
-    }
-
-    return .{
-        .text = try combined.toOwnedSlice(alloc),
-        .paths = try paths.toOwnedSlice(alloc),
-    };
+    return combined.toOwnedSlice(gpa);
 }
 
-/// Combine `sources` into a single package document and finalize a
-/// `Resolver` with the embedded canonical WASI packages as fallback deps.
-pub fn parseSourcesWithDiag(
-    arena: Allocator,
-    sources: []const WitSource,
-    dir_label: []const u8,
-    diag: ?*ResolveDiagnostic,
-) ResolveError!Resolver {
-    const combined = try combineWitSources(arena, sources, dir_label, diag);
-    if (combined.text.len == 0) return error.EmptyWit;
-    const main = try parser.parse(arena, combined.text, null);
-    return finishWithEmbedded(arena, main, &.{});
+/// The files of a source that `combineWitSources` returned. Another source is one file without a path.
+pub fn splitWitSources(source: []const u8) WitSourceIterator {
+    if (std.mem.cutPrefix(u8, source, path_start)) |rest| return .{ .rest = rest };
+    return .{ .rest = source, .has_path = false };
+}
+
+pub const WitSourceIterator = struct {
+    rest: ?[]const u8,
+    has_path: bool = true,
+
+    pub fn next(it: *WitSourceIterator) ?WitSource {
+        const rest = it.rest orelse return null;
+        if (!it.has_path) {
+            it.rest = null;
+            return .{ .path = "", .text = rest };
+        }
+        const path, const texts = std.mem.cut(u8, rest, path_end) orelse {
+            // This is not from `combineWitSources`, but in the WIT, which can't have a NUL.
+            it.rest = null;
+            return .{ .path = "", .text = path_start };
+        };
+        const text, it.rest = std.mem.cut(u8, texts, path_start) orelse .{ texts, null };
+        return .{ .path = path, .text = std.mem.cutPrefix(u8, text, "\u{feff}") orelse text };
+    }
+};
+
+pub const Location = struct {
+    path: []const u8,
+    /// These start at 1. The column counts bytes.
+    line: usize,
+    column: usize,
+};
+
+/// Finds the position of `part`, which can be a name in the AST, in the combined source that it is
+/// from. Returns null if it is from another source.
+pub fn locate(source: []const u8, part: []const u8) ?Location {
+    var files = splitWitSources(source);
+    while (files.next()) |file| {
+        const offset = @intFromPtr(part.ptr) -% @intFromPtr(file.text.ptr);
+        if (file.path.len == 0 or offset > file.text.len) continue;
+        const before = file.text[0..offset];
+        const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |newline| newline + 1 else 0;
+        return .{
+            .path = file.path,
+            .line = 1 + std.mem.countScalar(u8, before, '\n'),
+            .column = 1 + offset - line_start,
+        };
+    }
+    return null;
 }
 
 /// Finalize a `Resolver`, appending the embedded canonical WASI
@@ -592,7 +415,7 @@ pub fn finishWithEmbedded(
     arena: Allocator,
     main: ast.Document,
     on_disk: []const ast.Document,
-) ResolveError!Resolver {
+) parser.ParseError!Resolver {
     var all: std.ArrayList(ast.Document) = .empty;
     // Packages nested in the main file take precedence over everything but `main`.
     try all.appendSlice(arena, main.nested);
@@ -618,7 +441,7 @@ pub fn finishWithEmbedded(
 /// `wasi_canon.version_sets` order (newest version first) so that for an
 /// UNVERSIONED `wasi:*` reference the first matching package — the
 /// newest embedded version — wins. Documents are allocated into `arena`.
-pub fn embeddedWasiDocs(arena: Allocator) ResolveError![]ast.Document {
+pub fn embeddedWasiDocs(arena: Allocator) parser.ParseError![]ast.Document {
     var docs: std.ArrayList(ast.Document) = .empty;
     for (wasi_canon.version_sets) |vs| {
         for (vs.packages) |pkg| {
@@ -626,8 +449,7 @@ pub fn embeddedWasiDocs(arena: Allocator) ResolveError![]ast.Document {
             for (pkg.files, 0..) |file, j| {
                 sources[j] = .{ .path = file.path, .text = file.content };
             }
-            const combined = try combineWitSources(arena, sources, pkg.name, null);
-            var doc = try parser.parse(arena, combined.text, null);
+            var doc = try parser.parseFiles(arena, sources, null);
             doc.is_bundled = true;
             try docs.append(arena, doc);
         }
@@ -731,54 +553,9 @@ test "resolver: package missing version on either side matches" {
     try std.testing.expect(iface != null);
 }
 
-test "scanForPackageDecl: finds leading decl past whitespace/comments/annotations" {
-    // Plain package decl at the very start.
-    {
-        const buf = "package wasi:http@0.2.6;\ninterface i { f: func(); }";
-        const r = scanForPackageDecl(buf).?;
-        try std.testing.expectEqualStrings("package wasi:http@0.2.6;", buf[r.start..r.end]);
-    }
-    // Leading line + block comments.
-    {
-        const buf =
-            \\// header comment
-            \\/* block */
-            \\package wasi:http@0.2.6;
-        ;
-        const r = scanForPackageDecl(buf).?;
-        try std.testing.expectEqualStrings("package wasi:http@0.2.6;", buf[r.start..r.end]);
-    }
-    // Leading doc comments + annotations.
-    {
-        const buf =
-            \\/// doc
-            \\@since(version = 0.2.0)
-            \\package wasi:http@0.2.6;
-        ;
-        const r = scanForPackageDecl(buf).?;
-        try std.testing.expectEqualStrings("package wasi:http@0.2.6;", buf[r.start..r.end]);
-    }
-    // No leading decl — returns null.
-    {
-        const buf = "interface i { f: func(); }";
-        try std.testing.expect(scanForPackageDecl(buf) == null);
-    }
-    // A nested package is not one either.
-    {
-        const buf = "package wasi:http@0.2.6 { interface i { f: func(); } }";
-        try std.testing.expect(scanForPackageDecl(buf) == null);
-    }
-    // `package` appearing mid-stream is NOT a leading decl.
-    {
-        const buf = "interface i { f: func(); }\npackage wasi:http@0.2.6;";
-        try std.testing.expect(scanForPackageDecl(buf) == null);
-    }
-}
-
 test "resolver #195p2: multi-file primary package — decl in non-first file" {
     // Repro mirrors wasi-http/wit/: handler.wit (no pkg decl),
     // proxy.wit (carries the decl), types.wit (no pkg decl).
-    // Alphabetical concat → decl mid-stream → parse fails pre-fix.
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const allocator = ar.allocator();
@@ -787,51 +564,18 @@ test "resolver #195p2: multi-file primary package — decl in non-first file" {
         .{ .path = "a-handler.wit", .text = "interface handler { handle: func(); }" },
         .{ .path = "b-proxy.wit", .text = "package wasi:http@0.2.6;\nworld w { import handler; }" },
         .{ .path = "c-types.wit", .text = "interface types { t: func(); }" },
+        .{ .path = "d-other.wit", .text = "package other:name { interface i { } }" },
     };
 
-    const res = try parseSourcesWithDiag(allocator, &sources, "wit", null);
-    try std.testing.expect(res.main.package != null);
-    try std.testing.expectEqualStrings("wasi", res.main.package.?.namespace);
-    try std.testing.expectEqualStrings("http", res.main.package.?.name);
-    try std.testing.expectEqualStrings("0.2.6", res.main.package.?.version.?);
-    // All three files' items should be merged into one document.
+    const main = try parser.parse(allocator, try combineWitSources(allocator, &sources), null);
+    try std.testing.expectFmt("wasi:http@0.2.6", "{f}", .{main.package.?});
+    try std.testing.expectFmt("other:name", "{f}", .{main.nested[0].package.?});
+    // All files' items should be merged into one document.
     // Order: items from the decl-bearing file first (just `world w`),
     // then alphabetical others (`handler` then `types`).
-    try std.testing.expectEqual(@as(usize, 3), res.main.items.len);
-}
-
-test "resolver #195p2: package decl conflict between files" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const allocator = ar.allocator();
-
-    const sources = [_]WitSource{
-        .{ .path = "a.wit", .text = "package wasi:http@0.2.6;\ninterface i { f: func(); }" },
-        .{ .path = "b.wit", .text = "package wasi:http@0.2.5;\ninterface j { f: func(); }" },
-    };
-
-    var diag: ResolveDiagnostic = .{};
-    const got = parseSourcesWithDiag(allocator, &sources, "wit", &diag);
-    try std.testing.expectError(error.PackageDeclConflict, got);
-    try std.testing.expect(diag.msg.len > 0);
-    try std.testing.expect(diag.path.len > 0);
-    try std.testing.expect(diag.path2.len > 0);
-}
-
-test "resolver #195p2: no package decl in directory" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const allocator = ar.allocator();
-
-    const sources = [_]WitSource{
-        .{ .path = "a.wit", .text = "interface i { f: func(); }" },
-        .{ .path = "b.wit", .text = "interface j { f: func(); }" },
-    };
-
-    var diag: ResolveDiagnostic = .{};
-    const got = parseSourcesWithDiag(allocator, &sources, "wit", &diag);
-    try std.testing.expectError(error.NoPackageDeclInDirectory, got);
-    try std.testing.expect(diag.msg.len > 0);
+    try std.testing.expectEqual(@as(usize, 3), main.items.len);
+    try std.testing.expectEqualStrings("w", main.items[0].world.name);
+    try std.testing.expectEqualStrings("handler", main.items[1].interface.name);
 }
 
 test "resolver #195p2: duplicate-but-matching package decls are deduped" {
@@ -847,11 +591,9 @@ test "resolver #195p2: duplicate-but-matching package decls are deduped" {
         .{ .path = "b.wit", .text = "package ex:p@1.0.0;\ninterface ib { f: func(); }" },
     };
 
-    const res = try parseSourcesWithDiag(allocator, &sources, "wit", null);
-    try std.testing.expect(res.main.package != null);
-    try std.testing.expectEqualStrings("ex", res.main.package.?.namespace);
-    try std.testing.expectEqualStrings("p", res.main.package.?.name);
-    try std.testing.expectEqual(@as(usize, 2), res.main.items.len);
+    const main = try parser.parseFiles(allocator, &sources, null);
+    try std.testing.expectFmt("ex:p@1.0.0", "{f}", .{main.package.?});
+    try std.testing.expectEqual(@as(usize, 2), main.items.len);
 }
 
 test "resolver #195p2: canonical wasi-http proxy world resolves through the layout" {
@@ -864,7 +606,7 @@ test "resolver #195p2: canonical wasi-http proxy world resolves through the layo
         .{ .path = "proxy.wit", .text = @embedFile("wasi-canon/0.2.6/http/proxy.wit") },
         .{ .path = "types.wit", .text = @embedFile("wasi-canon/0.2.6/http/types.wit") },
     };
-    const res = try parseSourcesWithDiag(allocator, &http_sources, "http", null);
+    const res = try finishWithEmbedded(allocator, try parser.parseFiles(allocator, &http_sources, null), &.{});
 
     // Main package is wasi:http@0.2.6.
     try std.testing.expect(res.main.package != null);
@@ -1147,6 +889,42 @@ test "resolver: a WASI package of the user is merged with the bundled one" {
     const any_version: ast.PackageId = .{ .namespace = "wasi", .name = "cli" };
     const stdout = res.findInterfaceWithPkg(.{ .package = any_version, .name = "stdout" }).?;
     try std.testing.expectEqualStrings("0.2.6", stdout.pkg.version.?);
+}
+
+test "resolver: a WIT file with the text that is between files" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const source = try combineWitSources(ar.allocator(), &.{.{ .path = "a.wit", .text = "package a:b;" ++ path_start }});
+    try std.testing.expectError(error.UnexpectedChar, parser.parse(ar.allocator(), source, null));
+}
+
+test "resolver: a package with a version next to one without" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const allocator = ar.allocator();
+
+    const main = try parser.parse(allocator, "package a:b; world w { }", null);
+    var deps: [3]ast.Document = undefined;
+    for (&deps, [_][]const u8{
+        "package a:c; interface i { none: func(); } interface only-here { } world v { import i; }",
+        "package a:c@1.0.0; interface i { one: func(); } world v { import i; }",
+        "package a:c@2.0.0; interface i { two: func(); } world v { import i; }",
+    }) |*dep, source| dep.* = try parser.parse(allocator, source, null);
+    const res = try finishWithEmbedded(allocator, main, &deps);
+
+    for ([_]?[]const u8{ null, "1.0.0", "2.0.0" }, [_][]const u8{ "none", "one", "two" }) |version, func| {
+        const pkg: ast.PackageId = .{ .namespace = "a", .name = "c", .version = version };
+        const world = res.findWorld(.{ .package = pkg, .name = "v" }).?;
+        try std.testing.expectEqualDeep(pkg, world.pkg);
+        // Also if the package is only known from where the name is.
+        for ([_]?Resolver.Lookup{
+            res.findInterfaceWithPkg(.{ .package = pkg, .name = "i" }),
+            res.findInterfaceWithPkgCtx(world.world.items[0].import.interface_ref.ref, world.pkg),
+        }) |hit| try std.testing.expectEqualStrings(func, hit.?.iface.items[0].func.name);
+    }
+    const second: ast.PackageId = .{ .namespace = "a", .name = "c", .version = "2.0.0" };
+    // If only the package without a version has it, that one is used.
+    try std.testing.expect(res.findInterface(.{ .package = second, .name = "only-here" }) != null);
 }
 
 test "resolver: types that a bundled interface can use" {

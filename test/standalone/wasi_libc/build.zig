@@ -67,6 +67,8 @@ pub fn build(b: *std.Build) void {
     addPartOfWasiTests(b, optimize, link_step, run_step);
     addWitDepsTests(b, optimize, link_step, run_step);
     addFailedComponentTest(b, run_step);
+    addWorldItemsTests(b, optimize, link_step, run_step);
+    addWitErrorTests(b, optimize, link_step);
     addPollReadTests(b, optimize, .wasip2, link_step, run_step);
     addStdinTests(b, optimize, link_step, run_step);
     addFilesTests(b, optimize, link_step, run_step);
@@ -110,6 +112,7 @@ pub fn build(b: *std.Build) void {
 
     addPollStartTests(b, optimize, link_step, run_step);
     addStreamNamesTests(b, optimize, files.getDirectory(), link_step, run_step);
+    addNestedFuturesTest(b, optimize, link_step, run_step);
 
     for ([_]std.Target.Os.Tag{ .wasip2, .wasip3 }) |os_tag| {
         const getsockopt = b.addExecutable(.{
@@ -266,6 +269,31 @@ fn addStreamNamesTests(
         run.expectStdOutEqual("ok\n");
         run_step.dependOn(&run.step);
     }
+}
+
+fn addNestedFuturesTest(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    const exe = b.addExecutable(.{
+        .name = "nested-futures",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    exe.wasi_exec_model = .reactor;
+    exe.wit_path = b.path("nested_futures.wit");
+    exe.root_module.addCSourceFile(.{ .file = b.path("nested_futures.c") });
+    link_step.dependOn(&exe.step);
+
+    const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", "test()" }));
+    run.addArtifactArg(exe);
+    run.expectStdOutEqual("0\n");
+    run_step.dependOn(&run.step);
 }
 
 fn addErrnoTests(
@@ -468,6 +496,91 @@ fn addFailedComponentTest(b: *std.Build, run_step: *std.Build.Step) void {
     run.addFileArg(b.path("wit_deps.c"));
     run.expectStdOutEqual("the WIT world exports 'test-files', but the program does not\n");
     run_step.dependOn(&run.step);
+}
+
+/// A world has types, functions and interfaces of its own.
+fn addWorldItemsTests(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    link_step: *std.Build.Step,
+    run_step: *std.Build.Step,
+) void {
+    for ([_]struct { use_lld: bool = false, is_importer: bool = false }{
+        .{},
+        .{ .use_lld = true },
+        .{ .is_importer = true },
+    }) |case| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("world-items{s}{s}", .{
+                if (case.is_importer) "-importer" else "",
+                if (case.use_lld) "-lld" else "",
+            }),
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = case.use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.wit_path = b.path("world_items.wit");
+        exe.wit_world = if (case.is_importer) "importer" else "exporter";
+        exe.root_module.addCSourceFile(.{
+            .file = b.path("world_items.c"),
+            .flags = if (case.is_importer) &.{"-DIMPORTER"} else &.{},
+        });
+        link_step.dependOn(&exe.step);
+
+        if (case.is_importer) {
+            // Nothing provides the imports, so only check that the component is valid.
+            const compile = b.addSystemCommand(&.{
+                "wasmtime", "compile", "-W",
+                "component-model-async=y,component-model-more-async-builtins=y," ++
+                    "component-model-fixed-length-lists=y,component-model-implements=y",
+                "-o",
+            });
+            _ = compile.addOutputFileArg("world_items.cwasm");
+            compile.addArtifactArg(exe);
+            run_step.dependOn(&compile.step);
+            continue;
+        }
+        for ([_][2][]const u8{
+            .{ "greet({name: \"Zig\", place: {x: 3, y: 4}}, sad)", "\"Zig is sad at 3, 4\"\n" },
+            .{ "sum([{x: 1, y: 2}, {x: 30, y: 40}])", "{x: 31, y: 42}\n" },
+            .{ "next-two(5)", "ok(7)\n" },
+            .{ "next-two(-1)", "err(\"negative\")\n" },
+        }) |call| {
+            const run = b.addSystemCommand(&(wasmtime_preview3 ++ [_][]const u8{ "--invoke", call[0] }));
+            run.addArtifactArg(exe);
+            run.expectStdOutEqual(call[1]);
+            run_step.dependOn(&run.step);
+        }
+    }
+}
+
+/// A message says where the mistake in the WIT files is.
+fn addWitErrorTests(b: *std.Build, optimize: std.builtin.OptimizeMode, link_step: *std.Build.Step) void {
+    const files = b.addWriteFiles();
+    _ = files.add("wit/interface.wit", "interface i {\n    f: func( -> s32;\n}\n");
+    _ = files.add("wit/world.wit", "package a:b;\n\nworld w {\n    export i;\n}\n");
+    for ([_]bool{ false, true }) |use_lld| {
+        const exe = b.addExecutable(.{
+            .name = if (use_lld) "wit-error-lld" else "wit-error",
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasip3 }),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .use_lld = use_lld,
+        });
+        exe.wasi_exec_model = .reactor;
+        exe.wit_path = files.getDirectory().path(b, "wit");
+        exe.root_module.addCSourceFile(.{ .file = b.path("world_items.c") });
+        // Without it, the program is not linked.
+        _ = exe.getEmittedBin();
+        exe.expect_errors = .{ .contains = "interface.wit:2:14: expected the name of a parameter or `)`, found `->`" };
+        link_step.dependOn(&exe.step);
+    }
 }
 
 /// Standard error is the other end of standard input, so the program decides when there is input.
