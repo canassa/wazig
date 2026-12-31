@@ -170,7 +170,8 @@ test "fields far from the start of a struct" {
     if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
 
     const base = 1 << 40;
-    inline for (.{ (1 << 24) - 64, 1 << 24, 1 << 28 }) |size| {
+    inline for (.{ (1 << 24) - 64, 1 << 24, 1 << 28, 1 << 30, (1 << 31) - 8, 1 << 31, (1 << 32) - 64 }) |size| {
+        if (builtin.zig_backend == .stage2_llvm and size >= 1 << 29) continue; // TODO: the compiler crashes with debug information (#564)
         const Large = extern struct { bytes: [size]u8, first: u64, last: [4]u32 };
         const S = struct {
             noinline fn last(large: *Large) *[4]u32 {
