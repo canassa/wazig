@@ -1312,6 +1312,40 @@ const Wasip3ThreadImpl = struct {
         );
     }
 
+    /// A thread that only exists for calls from the host.
+    const HostThread = struct {
+        stack: ?*anyopaque = null,
+        stack_size: usize = 0,
+        slot_id: i32,
+        tls_address: usize,
+
+        const TaskHook = std.os.wasi.task_hook.TaskHook(HostThread);
+        var last_slot_id: i32 = 0;
+
+        pub fn createForCall() ?*TaskHook.CallThread {
+            const allocator = std.heap.wasm_allocator;
+            const tls_align = @max(__tls_align(), 1);
+            // The address has to be different for each thread, even if there are no variables.
+            const tls_memory = allocator.alloc(u8, @max(__tls_size(), 1) + tls_align - 1) catch return null;
+            const thread = allocator.create(TaskHook.CallThread) catch return null;
+            last_slot_id += 1;
+            thread.* = .{ .td = .{
+                .slot_id = last_slot_id,
+                .tls_address = std.mem.alignForward(usize, @intFromPtr(tls_memory.ptr), tls_align),
+            } };
+            __wasm_init_tls(@ptrFromInt(thread.td.tls_address));
+            return thread;
+        }
+
+        // Only programs that can start threads have these. Several objects of a program can have them, and then all of
+        // them have to use the same ones. If the program links libc, these are the ones of libc, which are not weak.
+        comptime {
+            @export(&TaskHook.hook, .{ .name = "__wasm_task_hook", .linkage = .weak });
+            @export(&TaskHook.activate, .{ .name = "__wasm_task_hook_activate", .linkage = .weak, .visibility = .hidden });
+        }
+
+        extern fn __wasm_task_hook_activate() usize;
+    };
     fn threadEntry(raw_thread: usize) callconv(.c) void {
         const td: *CoopThread = @ptrFromInt(raw_thread);
         if (comptime use_self_hosted_tls) {
@@ -1442,6 +1476,7 @@ const Wasip3ThreadImpl = struct {
             .arg = @intFromPtr(td),
         };
 
+        p3.main_tls_base = HostThread.__wasm_task_hook_activate();
         const tid = p3.spawnCooperativeThread(start_args);
         if (tid < 0) {
             return error.SystemResources;

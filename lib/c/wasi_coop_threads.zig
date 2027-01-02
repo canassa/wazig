@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const wasi = std.os.wasi;
 const p3 = wasi.p3;
 const symbol = @import("../c.zig").symbol;
+const strongSymbol = @import("../c.zig").strongSymbol;
 
 comptime {
     if (builtin.os.tag != .wasip3 or !builtin.target.isWasiLibC()) {
@@ -104,6 +105,9 @@ const Pthread = extern struct {
     shadow_stack_len: usize = 0,
     tls_address: usize = 0,
     name: [16]u8 = @splat(0),
+
+    /// For `TaskHook`.
+    pub const createForCall = createCallThread;
 };
 
 const ClockId = extern struct {
@@ -240,6 +244,7 @@ fn coopThreadSelf() *Pthread {
             if (slot_table[idx]) |td| return td;
         }
     }
+    if (comptime use_self_hosted_tls) return callThreadSelf();
     ensureMainThreadInit();
     return &__wasilibc_pthread_self;
 }
@@ -276,6 +281,7 @@ fn activateCoopThreading() void {
     futex_timedwait_fn = &p3.futexTimedWait;
     futex_wake_fn = &p3.futexWake;
     park_thread_fn = &p3.threadParkForever;
+    if (comptime use_self_hosted_tls) _ = TaskHook.activate();
 }
 
 fn allocThreadSlot(td: *Pthread) ?i32 {
@@ -347,6 +353,71 @@ fn timespecToAbsNs(ts: *const Timespec) union(enum) { ok: u64, invalid, past } {
     const sec: u64 = @intCast(ts.tv_sec);
     const nsec: u64 = @intCast(ts.tv_nsec);
     return .{ .ok = sec *| std.time.ns_per_s +| nsec };
+}
+
+// --- Calls from the host ---
+
+const TaskHook = wasi.task_hook.TaskHook(Pthread);
+
+/// Zig code that does not link libc calls this before it starts a thread with `std.Thread`.
+fn __wasm_task_hook_activate() callconv(.c) usize {
+    activateCoopThreading();
+    return p3.main_tls_base;
+}
+
+fn callThreadSelf() *Pthread {
+    return if (TaskHook.currentThread()) |thread| &thread.td else mainThreadSelf();
+}
+
+/// The idle threads for calls stay in the list, but they have no stack.
+fn isOnlyThread(self: *const Pthread) bool {
+    var td = self.next orelse return true;
+    while (td != self) : (td = td.next.?) {
+        if (td == &__wasilibc_pthread_self or td.stack != null) return false;
+    }
+    return true;
+}
+
+/// Returns null if there is not enough memory.
+fn createCallThread() ?*TaskHook.CallThread {
+    const thread_size = std.mem.alignForward(usize, @sizeOf(TaskHook.CallThread), 16);
+    const tsd_size = std.mem.alignForward(usize, @sizeOf(?*anyopaque) * PTHREAD_KEYS_MAX, 16);
+    const tls_align = @max(__tls_align(), 1);
+    const memory = std.heap.wasm_allocator.alignedAlloc(u8, .@"16", thread_size + tsd_size + __tls_size() + tls_align - 1) catch return null;
+    @memset(memory, 0);
+
+    const thread: *TaskHook.CallThread = @ptrCast(memory.ptr);
+    const td = &thread.td;
+    const slot_id = allocThreadSlot(td) orelse {
+        std.heap.wasm_allocator.free(memory);
+        return null;
+    };
+    const main = mainThreadSelf();
+    thread.* = .{
+        .td = .{
+            .self = td,
+            .prev = td,
+            .next = td,
+            .canary = main.canary,
+            .sysinfo = main.sysinfo,
+            .tid = slot_id,
+            // Nothing can wait for the end of this thread.
+            .detach_state = DT_DETACHED,
+            .tsd = @ptrCast(@alignCast(memory.ptr + thread_size)),
+            .slot_id = slot_id,
+            .tls_address = std.mem.alignForward(usize, @intFromPtr(memory.ptr) + thread_size + tsd_size, tls_align),
+        },
+    };
+    // It has none if it has called `pthread_exit`.
+    if (main.next) |next| {
+        td.prev = main;
+        td.next = next;
+        next.prev = td;
+        main.next = td;
+    }
+    __wasm_init_tls(@ptrFromInt(td.tls_address));
+    if (!coop_threading_enabled) current_thread_fn = &callThreadSelf;
+    return thread;
 }
 
 // --- Attributes (pthread_attr_*) ---
@@ -684,7 +755,7 @@ fn finishCurrentThread(result: ?*anyopaque) void {
     const state = self.detach_state;
 
     // If this is the only live thread, exit the process cleanly.
-    if (self.next == null or self.next == self) {
+    if (if (comptime use_self_hosted_tls) isOnlyThread(self) else self.next == null or self.next == self) {
         self.detach_state = state;
         exit(0);
     }
@@ -1546,6 +1617,11 @@ comptime {
     symbol(&__pthread_tsd_size, "__pthread_tsd_size");
     symbol(&__pthread_tsd_main, "__pthread_tsd_main");
     symbol(&__wasilibc_pthread_self, "__wasilibc_pthread_self");
+
+    if (use_self_hosted_tls) {
+        strongSymbol(&TaskHook.hook, "__wasm_task_hook");
+        strongSymbol(&__wasm_task_hook_activate, "__wasm_task_hook_activate");
+    }
 
     // Per-thread errno & task context
     symbol(&__errno_location, "__errno_location");
