@@ -1434,3 +1434,61 @@ test "undefined bits above small C parameters and results are ignored" {
     try expect(S.result(i16, @ptrCast(&S.identity), 0x0fffb) == -5);
     try expect(S.result(bool, @ptrCast(&S.identity), 0xff01) == 1);
 }
+
+test "small structs of all sizes with the calling convention of C" {
+    inline for (.{
+        [1]u8,  [2]u8,  [3]u8,  [4]u8,  [5]u8,  [6]u8,  [7]u8,  [8]u8,
+        [9]u8,  [10]u8, [11]u8, [12]u8, [13]u8, [14]u8, [15]u8, [16]u8,
+        [1]u16, [2]u16, [3]u16, [4]u16, [5]u16, [6]u16, [7]u16, [8]u16,
+    }) |Array| {
+        const S = struct {
+            const T = @typeInfo(Array).array.child;
+            const Bytes = extern struct { b: Array };
+            const Two = struct { x: u64, bytes: Bytes };
+
+            fn of(x: T) Bytes {
+                var bytes: Bytes = undefined;
+                for (&bytes.b, 0..) |*b, i| b.* = x +% @as(T, @intCast(i));
+                return bytes;
+            }
+            noinline fn result(x: T) callconv(.c) Bytes {
+                return of(x);
+            }
+            noinline fn all(x: T) callconv(.c) Bytes {
+                return .{ .b = @splat(x) };
+            }
+            noinline fn pointer(p: *const Bytes) callconv(.c) Bytes {
+                return p.*;
+            }
+            noinline fn field(p: *const Two) callconv(.c) Bytes {
+                return p.bytes;
+            }
+            noinline fn parameter(a: u64, x: Bytes, b: u32) callconv(.c) Bytes {
+                return if (a == b) x else of(0);
+            }
+            noinline fn both(x: Bytes, y: Bytes, z: Bytes) callconv(.c) u32 {
+                var sum: u32 = 0;
+                for (x.b, y.b, z.b) |a, b, c| sum = sum *% 7 +% a +% @as(u32, b) * 2 +% @as(u32, c) * 3;
+                return sum;
+            }
+            noinline fn forward(p: *const Bytes, x: Bytes) callconv(.c) u32 {
+                return both(p.*, x, result(5));
+            }
+        };
+        var x: S.T = 3;
+        _ = &x;
+        const expected = S.of(x);
+        const two: S.Two = .{ .x = 1, .bytes = expected };
+        try expectEqual(expected, S.result(x));
+        try expectEqual(@as(Array, @splat(x)), S.all(x).b);
+        try expectEqual(expected, S.pointer(&expected));
+        try expectEqual(expected, S.field(&two));
+        try expectEqual(expected, S.parameter(x, expected, x));
+        var sum: u32 = 0;
+        for (0..expected.b.len) |i| {
+            const b: S.T = @intCast(i);
+            sum = sum *% 7 +% (x + b) +% @as(u32, x + 1 + b) * 2 +% @as(u32, 5 + b) * 3;
+        }
+        try expectEqual(sum, S.forward(&expected, S.of(x + 1)));
+    }
+}
