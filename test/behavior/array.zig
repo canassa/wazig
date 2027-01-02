@@ -1285,3 +1285,24 @@ test "comptime-known indices of element pointers, loads and stores" {
     try constIndexLanes(u32, 4);
     try constIndexLanes(u64, 2);
 }
+
+test "pointer to an array whose size does not fit in u64" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn at(comptime len: usize, p: *const [len]u8, i: usize) u8 {
+            return p[i];
+        }
+        noinline fn nested(p: *const [1 << 40][1 << 40]u32) u32 {
+            return p[0][2];
+        }
+    };
+    const bytes = [_]u8{ 1, 2, 3 };
+    inline for (.{ 1 << 60, 1 << 61, (1 << 61) + 1, std.math.maxInt(usize) }) |len| {
+        try expect(S.at(len, @ptrCast(&bytes), 2) == 3);
+    }
+    if (builtin.zig_backend == .stage2_wasm) return; // TODO: the compiler crashes for elements of 4 GiB or more
+    const words = [_]u32{ 1, 2, 3 };
+    try expect(S.nested(@ptrCast(&words)) == 3);
+}
