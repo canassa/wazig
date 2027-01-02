@@ -1900,7 +1900,8 @@ pub const Object = struct {
                 o.debug_compile_unit.unwrap().?, // scope
                 0, // line
                 try o.getDebugType(pt, ty.childType(zcu)),
-                ty.abiSize(zcu) * 8,
+                // A pointer can have an array of 2^61 bytes or more as its child. Debuggers use the length below.
+                ty.abiSize(zcu) *| 8,
                 ty.abiAlignment(zcu).toByteUnits().? * 8,
                 try o.builder.metadataTuple(&.{
                     try o.builder.debugSubrange(

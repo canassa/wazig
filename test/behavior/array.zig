@@ -1285,3 +1285,18 @@ test "comptime-known indices of element pointers, loads and stores" {
     try constIndexLanes(u32, 4);
     try constIndexLanes(u64, 2);
 }
+
+test "pointer to an array whose size in bits does not fit in u64" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn at(comptime len: usize, p: *const [len]u8, i: usize) u8 {
+            return p[i];
+        }
+    };
+    const bytes = [_]u8{ 1, 2, 3 };
+    inline for (.{ 1 << 60, 1 << 61, (1 << 61) + 1, std.math.maxInt(usize) }) |len| {
+        try expect(S.at(len, @ptrCast(&bytes), 2) == 3);
+    }
+}
