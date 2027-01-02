@@ -961,3 +961,43 @@ test "switch loop with a jump table under high register pressure" {
     try expect(S.addSquares(6) == 1119);
     try expect(S.addSquares(7) == 1019);
 }
+
+test "switch loop with cases at both ends of u64" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const max = std.math.maxInt(u64);
+
+        noinline fn steps(first: u64) u32 {
+            var count: u32 = 0;
+            return state: switch (first) {
+                0 => {
+                    count += 1000;
+                    continue :state 1;
+                },
+                1...2 => |value| {
+                    count += 100;
+                    continue :state value + 1;
+                },
+                max - 1 => {
+                    count += 10;
+                    continue :state max;
+                },
+                max => count,
+                else => {
+                    count += 1;
+                    continue :state max - 1;
+                },
+            };
+        }
+    };
+    try expect(S.steps(0) == 1211);
+    try expect(S.steps(2) == 111);
+    try expect(S.steps(1 << 63) == 11);
+    try expect(S.steps(S.max - 1) == 10);
+    try expect(S.steps(S.max) == 0);
+}
