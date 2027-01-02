@@ -1868,6 +1868,8 @@ pub fn buildExeSubprocess(
 ) BuildExeSubprocessError!BuildExeSubprocessResult {
     const cmd: SubprocessCommand = .{ .argv = options.argv };
 
+    if (options.cache_manifest) |man| try man.beginDiscovery(.{});
+
     var child = std.process.spawn(io, .{
         .argv = options.argv,
         .environ_map = options.environ_map,
@@ -1980,6 +1982,9 @@ pub fn buildExeSubprocess(
                             .prefix = @intCast(@backingInt(prefix)),
                             .sub_path = sub_path,
                         } },
+                        // The compiler writes `b/<digest>/builtin.zig` if it does not exist yet.
+                        .is_immutable = prefix == .global_cache and sub_path.len > 2 and
+                            sub_path[0] == 'b' and Dir.path.isSep(sub_path[1]),
                     }) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => |e| return e,
                         else => |e| {
